@@ -1,5 +1,7 @@
 # Release builds for WireRoost: static Linux binaries for x86-64 and ARM64 with SHA-256
 # checksums, a multi-architecture container image on GHCR, and a GitHub Release.
+# When the tagged version is not already on crates.io, a protected environment
+# gates OIDC-based publication with a short-lived crates.io token.
 #
 # Template kept outside .github/workflows/ in the private development repository, where
 # GitHub Actions does not run it; the export to the public repository places it in
@@ -198,3 +200,127 @@ jobs:
           minor="${version%.*}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker buildx imagetools create --tag "$image:$minor" "$image@$DIGEST"
+
+  # Lightweight registry check with no environment, so a version that is
+  # already on crates.io (0.3.3 was published manually) skips publication
+  # without waiting for the crates-io reviewer gate.
+  check-crates-io:
+    name: Check crates.io for this version
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      published: ${{ steps.registry.outputs.published }}
+      version: ${{ steps.registry.outputs.version }}
+    steps:
+      - name: Check whether this exact version is already published
+        id: registry
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          response="$RUNNER_TEMP/crates-io-version.json"
+          status="$(
+            curl --silent --show-error --location \
+              --retry 3 --retry-all-errors \
+              --header "User-Agent: wireroost-release-workflow" \
+              --output "$response" --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/wireroost/${version}"
+          )"
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "wireroost ${version} is already published on crates.io; skipping"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              echo "wireroost ${version} is not on crates.io; publication will use OIDC trusted publishing"
+              ;;
+            *)
+              cat "$response" || true
+              echo "::error::crates.io returned HTTP ${status} for wireroost ${version}"
+              exit 1
+              ;;
+          esac
+
+  # Rebuild and verify the exact publishable archive before publication.
+  # cargo package compiles the crate, which runs dependency build scripts and
+  # proc macros, so it must not share a job with id-token: write: that
+  # permission lets any process in the job request an OIDC token. This job has
+  # the workflow default (contents: read) and no environment.
+  verify-crate:
+    name: Verify crate package
+    needs: [preflight, check-crates-io, release]
+    if: needs.check-crates-io.outputs.published != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Verify crates.io package
+        run: cargo package --locked
+
+  # The first crates.io release (0.3.3) was a manual cargo publish so the
+  # crate could be claimed and its GitHub trusted publisher configured. A
+  # version that is already on crates.io never reaches this job, so the
+  # protected crates-io environment is not asked for a review.
+  #
+  # This is the only job that can mint the crates.io OIDC token, so it never
+  # builds: verification happened in verify-crate, and cargo publish
+  # --no-verify only assembles the archive from this same commit. Cargo cannot
+  # upload a prebuilt .crate, so there is no artifact to hand over.
+  publish-crate:
+    name: Publish crate
+    needs: [check-crates-io, verify-crate]
+    if: needs.check-crates-io.outputs.published != 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Check whether this exact version is already published
+        id: registry
+        env:
+          VERSION: ${{ needs.check-crates-io.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$RUNNER_TEMP/crates-io-version.json"
+          status="$(
+            curl --silent --show-error --location \
+              --retry 3 --retry-all-errors \
+              --header "User-Agent: wireroost-release-workflow" \
+              --output "$response" --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/wireroost/${VERSION}"
+          )"
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "wireroost ${VERSION} is already published on crates.io; skipping"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              cat "$response" || true
+              echo "::error::crates.io returned HTTP ${status} for wireroost ${VERSION}"
+              exit 1
+              ;;
+          esac
+      - name: Authenticate to crates.io with OIDC
+        if: steps.registry.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish to crates.io
+        if: steps.registry.outputs.published == 'false'
+        # The archive was built and verified in verify-crate, which cannot
+        # request an OIDC token. Do not run package build scripts or proc
+        # macros in this job, where the publication credential is available.
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
