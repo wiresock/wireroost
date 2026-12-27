@@ -1,0 +1,8 @@
+# Scripts must keep their line endings on any system
+*.sh  text eol=lf
+*.py  text eol=lf
+*.ps1 text eol=crlf
+# The page names its script by a hash of its text: one kind of line end on any system
+*.html text eol=lf
+# The embedded help is line-oriented, including when exported on Windows.
+assets/help.txt text eol=lf

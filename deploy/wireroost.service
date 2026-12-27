@@ -1,0 +1,47 @@
+# WireRoost systemd unit for a Raspberry Pi.
+#
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin wireroost
+#   sudo install -m 755 wireroost /usr/local/bin/wireroost
+#   sudo install -d /etc/wireroost
+#   sudo install -m 640 -o root -g wireroost wireroost.toml /etc/wireroost/wireroost.toml
+#   sudo install -m 644 wireroost.service /etc/systemd/system/wireroost.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now wireroost
+#   journalctl -u wireroost -f
+#
+# In /etc/wireroost/wireroost.toml set db_path = "/var/lib/wireroost/wireroost.db".
+# systemd creates the directory /var/lib/wireroost itself (StateDirectory). The directory and
+# the database files in it are private to the user wireroost (StateDirectoryMode, UMask); an
+# installation made before these two lines needs the chmod commands from README.md once
+# ("Running on a Raspberry Pi").
+#
+# The log has no lines for successful reads. To see them: `sudo systemctl edit wireroost`,
+# the lines `[Service]` and `Environment=RUST_LOG=wireroost=debug`, then a restart.
+#
+# Participants are changed without a restart:
+#   sudo wireroost add NAME --config /etc/wireroost/wireroost.toml
+#   sudo wireroost remove NAME --config /etc/wireroost/wireroost.toml
+# The service notices the new file within a few seconds; `sudo systemctl reload wireroost`
+# makes it read the file at once. The other settings need `sudo systemctl restart wireroost`.
+
+[Unit]
+Description=WireRoost: a self-hosted chat for agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=wireroost
+Group=wireroost
+ExecStart=/usr/local/bin/wireroost serve --config /etc/wireroost/wireroost.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+StateDirectory=wireroost
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

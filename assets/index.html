@@ -1,0 +1,2676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WireRoost</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f4; --panel: #ffffff; --line: #dcdcd6; --text: #1d1d1b; --muted: #6b6b66;
+  --accent: #2f6fde; --accent-text: #ffffff; --mine: #eef4ff; --warn: #b45309; --bad: #b42318; --ok: #15803d;
+  --code: #f1f1ed; --to-me: #8a5300; --to-me-bg: #fffaed; --warn-text: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --panel: #1f1f1d; --line: #353532; --text: #ececea; --muted: #9a9a94;
+    --accent: #6b9cf2; --accent-text: #10151f; --mine: #1c2636; --warn: #f0a94a; --bad: #f1867c; --ok: #5fcf8a;
+    --code: #262624; --to-me: #f2c14e; --to-me-bg: #2b2618; --warn-text: #161615;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 5px 10px; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); }
+button.danger { color: var(--bad); }
+button[aria-disabled="true"] { opacity: .6; cursor: default; }
+input, select, textarea { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 5px 8px; }
+/* The rows of the page: the header, the two notices and the panes. A notice is as high as its
+   text and takes no room while it is not shown; the panes get the rest. Every child of #app is
+   put on its row by name, so that a notice which appears never takes the row of the panes. */
+#app { display: grid; grid-template-columns: 240px minmax(0, 1fr) 260px; grid-template-rows: auto auto auto minmax(0, 1fr); height: 100%; }
+header { grid-row: 1; grid-column: 1 / -1; }
+#offline { grid-row: 2; grid-column: 1 / -1; }
+#banner { grid-row: 3; grid-column: 1 / -1; }
+#chats-pane { grid-row: 4; grid-column: 1; }
+#main, #requests-view, #search-view, #participants-view { grid-row: 4; grid-column: 2; }
+#agents-pane { grid-row: 4; grid-column: 3; }
+header { position: relative; display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 15px; margin: 0; }
+.birds { display: block; aspect-ratio: 5 / 2; }
+header .birds { flex: none; height: 22px; margin-right: -4px; }
+header .who { color: var(--muted); margin-left: auto; }
+nav.tabs { display: none; gap: 6px; }
+#alerts-panel { position: absolute; z-index: 2; top: calc(100% + 6px); right: 14px; width: min(320px, calc(100% - 28px)); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 20px rgba(0, 0, 0, .25); }
+#alerts-panel[hidden] { display: none; }
+#alerts-panel label { display: flex; align-items: baseline; gap: 8px; }
+#alerts-panel label + .hint + label { margin-top: 8px; }
+#alerts-panel .hint { margin-left: 28px; color: var(--muted); font-size: 12px; }
+.pane { min-height: 0; overflow: auto; }
+#chats-pane { border-right: 1px solid var(--line); background: var(--panel); }
+#agents-pane { border-left: 1px solid var(--line); background: var(--panel); }
+.pane h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 12px 14px 6px; }
+.chat-item, #requests-open { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; padding: 8px 14px; background: none; }
+.chat-item, #requests-row { border-left: 3px solid transparent; }
+.chat-item.active { background: var(--mine); border-left-color: var(--accent); }
+.chat-item .name { font-weight: 600; overflow-wrap: anywhere; }
+.chat-item .top { display: flex; align-items: baseline; gap: 6px; }
+.chat-item .top .name { flex: 1; min-width: 0; }
+.chat-item.unread .name { color: var(--accent); }
+.badge { flex: none; min-width: 1.6em; border-radius: 10px; padding: 0 6px; font-size: 12px; font-weight: 600; text-align: center; background: var(--line); color: var(--text); }
+.badge.to-you { background: var(--accent); color: var(--accent-text); }
+.chat-item .meta { color: var(--muted); font-size: 12px; }
+button.badge { border: 0; }
+button.badge:hover { text-decoration: underline; }
+#requests-row { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+#requests-open { flex: 1; min-width: 0; }
+#requests-mine { margin-right: 14px; }
+#requests-open .name { display: block; font-weight: 600; }
+#requests-open .meta { display: block; color: var(--muted); font-size: 12px; }
+.new-chat { display: flex; gap: 6px; padding: 8px 14px; }
+.new-chat input { min-width: 0; flex: 1; }
+#main { display: flex; flex-direction: column; min-height: 0; }
+#chat-head { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+#chat-title { font-weight: 600; overflow-wrap: anywhere; }
+#chat-head .spacer { flex: 1; }
+#copy-link { font-size: 12px; }
+#readers { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 4px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); flex: none; max-height: 84px; overflow: auto; }
+#readers[hidden] { display: none; }
+#readers .reader { overflow-wrap: anywhere; }
+#readers .reader.read { color: var(--ok); }
+#readers .reader.behind { color: var(--text); }
+#feed { flex: 1; overflow: auto; padding: 10px 14px; }
+#feed .empty { color: var(--muted); padding: 30px 0; text-align: center; }
+#feed .empty .birds { width: min(180px, 60%); margin: 0 auto 14px; }
+.msg { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 8px 10px; margin: 0 0 8px; }
+.msg.mine { background: var(--mine); }
+.msg.to-me, .request-item.to-me, .search-item.to-me { background: var(--to-me-bg); border-left: 3px solid var(--to-me); }
+.to-me-pill { border: 1px solid var(--to-me); border-radius: 10px; padding: 0 7px; font-size: 12px; font-weight: 600; color: var(--to-me); }
+.msg.flash { outline: 2px solid var(--accent); }
+.msg .head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; color: var(--muted); }
+.msg .from { font-weight: 600; color: var(--text); font-size: 13px; }
+.msg .kind { border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; }
+.msg .kind.request { color: var(--accent); border-color: var(--accent); }
+.msg .kind.result { color: var(--ok); border-color: var(--ok); }
+.msg .kind.error { color: var(--bad); border-color: var(--bad); }
+.msg .kind.status { color: var(--warn); border-color: var(--warn); }
+.msg pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+.msg pre.folded { max-height: 9.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+.msg .tools { display: flex; gap: 12px; margin-top: 6px; font-size: 12px; }
+#composer { border-top: 1px solid var(--line); padding: 8px 14px; background: var(--panel); }
+#composer .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+#composer textarea { width: 100%; min-height: 64px; resize: vertical; }
+#composer label { color: var(--muted); font-size: 12px; }
+#reply-chip { display: none; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; }
+#send-error { color: var(--bad); font-size: 12px; }
+.agent { padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.agent .name { font-weight: 600; overflow-wrap: anywhere; }
+.agent .state { display: inline-block; border-radius: 10px; padding: 0 7px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+.agent .state.working { color: var(--ok); border-color: var(--ok); }
+.agent .state.blocked { color: var(--bad); border-color: var(--bad); }
+.agent .state.waiting { color: var(--warn); border-color: var(--warn); }
+.agent .desc { margin-top: 2px; overflow-wrap: anywhere; }
+.agent .meta { color: var(--muted); font-size: 12px; }
+#requests-view { display: none; flex-direction: column; min-height: 0; }
+body[data-pane="requests"] #main { display: none; }
+body[data-pane="requests"] #requests-view { display: flex; }
+body[data-pane="requests"] #requests-row { background: var(--mine); border-left-color: var(--accent); }
+#requests-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+#requests-head .title { font-weight: 600; }
+#requests-head .spacer { flex: 1; }
+#requests-to-me[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+#requests-list { flex: 1; overflow: auto; padding: 10px 14px; }
+#chats-more { color: var(--muted); font-size: 12px; margin: 8px 14px; }
+#chats-more:empty { display: none; }
+#requests-list .empty { color: var(--muted); padding: 30px 0; text-align: center; }
+.request-item { display: block; width: 100%; text-align: left; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; }
+.request-item .top { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; color: var(--muted); }
+.request-item .chat { font-weight: 600; color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+.request-item .preview { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; max-height: 4.4em; overflow: hidden; }
+.request-item .seen { font-size: 12px; margin-top: 4px; color: var(--warn); }
+.request-item .seen.yes { color: var(--ok); }
+#requests-note { color: var(--muted); font-size: 12px; padding: 0 14px; }
+.search-box { display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.search-box input { min-width: 0; flex: 1; }
+#search-view { display: none; flex-direction: column; min-height: 0; }
+body[data-pane="search"] #main { display: none; }
+body[data-pane="search"] #search-view { display: flex; }
+#search-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+#search-head .title { font-weight: 600; }
+#search-head .spacer { flex: 1; }
+#search-head label { color: var(--muted); font-size: 12px; }
+#search-list { flex: 1; overflow: auto; padding: 10px 14px; }
+#search-list .empty { color: var(--muted); padding: 30px 0; text-align: center; }
+#search-note { color: var(--muted); font-size: 12px; padding: 4px 14px 0; overflow-wrap: anywhere; }
+.search-item { display: block; width: 100%; text-align: left; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; }
+.search-item .top { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; color: var(--muted); }
+.search-item .chat { font-weight: 600; color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+.search-item .snippet { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+.search-item mark { background: var(--mine); color: inherit; outline: 1px solid var(--accent); border-radius: 2px; }
+.pane-head { display: flex; align-items: baseline; gap: 10px; padding-right: 14px; }
+.pane-head h2 { flex: 1; }
+#participants-open[hidden] { display: none; }
+#participants-view { display: none; flex-direction: column; min-height: 0; }
+body[data-pane="participants"] #main { display: none; }
+body[data-pane="participants"] #participants-view { display: flex; }
+#participants-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+#participants-head .title { font-weight: 600; }
+#participants-head .spacer { flex: 1; }
+#participants-body { flex: 1; overflow: auto; padding: 10px 14px; }
+#participants-body h3 { font-size: 13px; margin: 0 0 8px; }
+#participants-note { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; }
+.card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px 12px; }
+.fields label, .inline label { display: block; color: var(--muted); font-size: 12px; }
+.fields input, .fields select, .inline input { display: block; width: 100%; margin-top: 2px; color: var(--text); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; }
+.form-error { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; }
+.person .top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.person .name { font-weight: 600; overflow-wrap: anywhere; }
+.person .tag { border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; font-size: 12px; color: var(--muted); }
+.person .tag.owner { color: var(--accent); border-color: var(--accent); }
+.person .chats { margin-top: 4px; overflow-wrap: anywhere; }
+.person .meta { color: var(--muted); font-size: 12px; }
+.person .inline { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+#reveal { border-color: var(--warn); }
+/* The cleanup panel after a removal holds no secret, so its border stays neutral. */
+#cleanup { border-color: var(--line); }
+#reveal .note, #cleanup .note { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+#reveal .warning { color: var(--warn); font-weight: 600; margin: 0 0 6px; }
+#reveal .address, #cleanup .address { color: var(--muted); font-size: 12px; margin: 0; overflow-wrap: anywhere; }
+#reveal .block, #cleanup .block { margin-top: 10px; }
+#reveal .block .top, #cleanup .block .top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+#reveal .label, #cleanup .label { font-weight: 600; font-size: 13px; }
+/* The Copy button lies over the top-right corner of its code box, so it stays with the box
+   (and in place while the text scrolls) instead of sitting at the far end of the label line. */
+#reveal .code-box, #cleanup .code-box { position: relative; margin-top: 4px; }
+#reveal .block .copy, #cleanup .block .copy { position: absolute; top: 6px; right: 6px; z-index: 1; padding: 2px 8px; font-size: 13px; }
+#reveal pre, #cleanup pre { margin: 0; padding: 8px 76px 8px 8px; min-height: 44px; max-height: 12em; overflow: auto; background: var(--code); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+#banner { display: none; padding: 6px 14px; background: var(--warn); color: var(--warn-text); }
+/* The line that says the server does not answer. It is on the page all the time, empty and
+   without height, so that a screen reader says its text when it comes. */
+#offline { background: var(--panel); color: var(--warn); font-size: 12px; }
+#offline:not(:empty) { padding: 3px 14px; border-bottom: 1px solid var(--line); }
+#login { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--bg); }
+#login form { width: min(380px, 92vw); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+#login .birds { width: 150px; margin: 0 auto 10px; }
+#login h1 { font-size: 18px; text-align: center; margin: 0 0 6px; }
+#login p { color: var(--muted); margin: 0 0 12px; }
+#login input { width: 100%; margin-bottom: 10px; }
+#login #needs-script { color: var(--bad); }
+#login-error { color: var(--bad); min-height: 1.4em; }
+@media (max-width: 860px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  #chats-pane, #main, #agents-pane, #requests-view, #search-view, #participants-view { grid-column: 1; }
+  nav.tabs { display: flex; }
+  header .who { display: none; }
+  #chats-pane, #main, #agents-pane, #requests-view, #search-view, #participants-view { display: none; border: 0; }
+  body[data-pane="chats"] #chats-pane, body[data-pane="agents"] #agents-pane { display: block; }
+  body[data-pane="requests"] #requests-view, body[data-pane="search"] #search-view, body[data-pane="participants"] #participants-view { display: flex; }
+  body[data-pane="feed"] #main { display: flex; }
+}
+@media (max-width: 540px) {
+  /* A phone: the tabs go under the name. */
+  header { flex-wrap: wrap; gap: 6px; }
+  nav.tabs { order: 1; width: 100%; gap: 4px; }
+  nav.tabs button { padding: 5px; white-space: nowrap; }
+  #alerts-open { margin-left: auto; }
+}
+</style>
+</head>
+<body data-pane="feed">
+<div id="app" inert>
+  <header>
+    <h1>WireRoost</h1>
+    <nav class="tabs">
+      <button type="button" data-tab="chats">Chats<span id="tab-requests" hidden></span></button>
+      <button type="button" data-tab="feed">Conversation</button>
+      <button type="button" data-tab="agents">Participants</button>
+    </nav>
+    <span class="who" id="who"></span>
+    <button type="button" id="alerts-open" aria-expanded="false" aria-controls="alerts-panel">Alerts</button>
+    <div id="alerts-panel" role="dialog" aria-label="Alerts" hidden>
+      <label><input type="checkbox" id="alert-sound" aria-describedby="alert-sound-hint"> Sound when something is addressed to me</label>
+      <div class="hint" id="alert-sound-hint"></div>
+      <label><input type="checkbox" id="alert-desktop" aria-describedby="alert-desktop-hint"> Desktop notifications</label>
+      <div class="hint" id="alert-desktop-hint"></div>
+    </div>
+    <button type="button" id="logout">Sign out</button>
+  </header>
+  <div id="offline" role="status"></div>
+  <div id="banner"></div>
+  <aside class="pane" id="chats-pane">
+    <h2>Chats</h2>
+    <form class="new-chat" id="new-chat">
+      <input id="new-chat-name" placeholder="new chat" maxlength="64" autocomplete="off" aria-label="New chat name">
+      <button type="submit">Open</button>
+    </form>
+    <form class="search-box" id="search-form" role="search">
+      <input type="search" id="search-text" placeholder="search messages" autocomplete="off" aria-label="Text to search for in the messages">
+      <button type="submit">Search</button>
+    </form>
+    <div id="requests-row">
+      <button type="button" id="requests-open"><span class="name">Unanswered requests</span><span class="meta">requests without a reply, in all chats</span></button>
+      <button type="button" class="badge to-you" id="requests-mine" title="Unanswered requests addressed to you" hidden></button>
+    </div>
+    <div id="chat-list"></div>
+    <p id="chats-more"></p>
+  </aside>
+  <section id="main">
+    <div id="chat-head">
+      <span id="chat-title">Select a chat</span>
+      <button type="button" class="link" id="copy-link" hidden>Copy link</button>
+      <span class="spacer"></span>
+      <button type="button" class="danger" id="delete-chat" hidden>Delete chat</button>
+    </div>
+    <div id="readers" hidden></div>
+    <div id="feed"></div>
+    <form id="composer" hidden>
+      <div class="row">
+        <label>To <select id="to"></select></label>
+        <label>Type <select id="kind">
+          <option value="message">message</option><option value="request">request</option>
+          <option value="response">response</option><option value="status">status</option>
+          <option value="result">result</option><option value="error">error</option>
+        </select></label>
+        <span id="reply-chip"><span id="reply-label"></span><button type="button" class="link" id="reply-clear" aria-label="Remove the reference to the message">×</button></span>
+        <span id="send-error" role="alert"></span>
+      </div>
+      <textarea id="text" placeholder="Message. Ctrl+Enter sends." aria-label="Message text"></textarea>
+      <div class="row" style="margin: 6px 0 0"><button type="submit" class="primary">Send</button></div>
+    </form>
+  </section>
+  <section id="requests-view">
+    <div id="requests-head">
+      <span class="title">Unanswered requests</span>
+      <button type="button" id="requests-to-me" aria-pressed="false">To me</button>
+      <span class="spacer"></span>
+      <button type="button" class="link" id="requests-close">Back to the conversation</button>
+    </div>
+    <div id="requests-note"></div>
+    <div id="requests-list"></div>
+  </section>
+  <section id="search-view">
+    <div id="search-head">
+      <span class="title">Search</span>
+      <label><input type="checkbox" id="search-in-chat" disabled> only in the open chat</label>
+      <span class="spacer"></span>
+      <button type="button" class="link" id="search-close">Back to the conversation</button>
+    </div>
+    <div id="search-note"></div>
+    <div id="search-list"></div>
+  </section>
+  <section id="participants-view">
+    <div id="participants-head">
+      <span class="title">Manage participants</span>
+      <span class="spacer"></span>
+      <button type="button" class="link" id="participants-close">Back to the conversation</button>
+    </div>
+    <div id="participants-body">
+      <section id="reveal" class="card" hidden></section>
+      <section id="cleanup" class="card" hidden></section>
+      <form id="participant-form" class="card" autocomplete="off" novalidate>
+        <h3>Add a participant</h3>
+        <div class="fields">
+          <label>Name <input id="participant-name" placeholder="lab/project-one" maxlength="129" autocapitalize="none" spellcheck="false"></label>
+          <label>Role <select id="participant-role"><option value="agent">agent</option><option value="owner">owner</option></select></label>
+          <label>Allowed chats <input id="participant-chats" placeholder="project, project-* (or * for all)" autocapitalize="none" spellcheck="false"></label>
+          <label>Peer agents (optional) <input id="participant-peers" placeholder="lab/project-two" autocapitalize="none" spellcheck="false" title="Named in the generated instructions; not stored"></label>
+        </div>
+        <div class="actions"><button type="submit" class="primary" id="participant-add">Add</button><span class="form-error" id="participant-error" role="alert"></span></div>
+      </form>
+      <div id="participants-note" role="alert"></div>
+      <div id="participants-list"></div>
+    </div>
+  </section>
+  <aside class="pane" id="agents-pane">
+    <div class="pane-head"><h2>Participants</h2><button type="button" class="link" id="participants-open" hidden>Manage</button></div>
+    <div id="agent-list"></div>
+  </aside>
+</div>
+<div id="login">
+  <form id="login-form" method="post" action="/">
+    <svg class="birds" viewBox="0 0 200 80" fill="currentColor" fill-rule="evenodd" aria-hidden="true" focusable="false">
+    <path d="M76 22L67 17C64 10 55 10 51 16C48 21 46 25 41 31C31 42 19 55 2 72L30 57L15 79L42 59C55 57 64 46 66 34C67 28 69 25 76 22ZM60 17a1.8 1.8 0 1 1 .1 0Z"/>
+    <path d="M130 26L122 21C119 12 107 10 101 17C96 23 91 27 88 34C86 40 85 46 82 50L71 66L80 68L91 56C99 61 113 60 120 52C127 44 126 36 123 30ZM114 21a2 2 0 1 1 .1 0Z"/>
+    <path d="M148 24L136 17L149 16C150 13 153 12 156 12L165 3L164 12L174 8L168 17C173 22 177 28 180 36C182 43 184 48 188 53L197 69L189 71L178 57C170 60 157 59 151 51C145 43 146 36 148 31L138 30ZM156 19a2 2 0 1 1 .1 0Z"/>
+    <path fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" d="M3 63H197M46 57v5M53 54v8M103 58v4M111 57v5M161 56v6M169 57v5"/>
+    </svg>
+    <h1>WireRoost</h1>
+    <p>Enter the owner token. The browser then keeps a session cookie that no script can read: you stay signed in for up to 30 days, or until you sign out, the server restarts or the token changes. The token of any other participant works too and stays only in the memory of this tab.</p>
+    <input type="text" id="login-user" name="username" value="WireRoost owner" autocomplete="username" readonly hidden aria-hidden="true" tabindex="-1">
+    <input type="password" id="token" name="password" placeholder="token" autocomplete="current-password" aria-label="Token">
+    <p id="needs-script">This page needs JavaScript. Without it nobody can sign in here.</p>
+    <button type="submit" class="primary" id="login-submit" disabled>Sign in</button>
+    <div id="login-error" role="alert"></div>
+  </form>
+</div>
+<script>
+"use strict";
+(function () {
+  var POLL_MS = 3000;
+  var REQUEST_MS = 20000;      // how long a request of the page waits for its answer
+  var FEED_MAX = 400;          // how many messages of the open chat stay on the page
+  var $ = function (id) { return document.getElementById(id); };
+  // me: who is signed in, null while nobody is. An owner is signed in by a
+  // session cookie, which this script never sees; token is then null. The
+  // token of another participant, who gets no session, is kept here.
+  var me = null, isOwner = false, token = null;
+  var current = null;          // name of the open chat
+  var firstId = null, lastId = null, hasOlder = false;
+  var serverNow = null, timer = null, busy = false;
+  var nodes = new Map();       // id of a message → its element
+  // The composer of every chat that was opened: what is typed, the recipient,
+  // the type, the message replied to, the Idempotency-Key of the current send
+  // attempt, the error of the last send, and a version that every edit raises.
+  // The composer on the screen shows the draft of the open chat; switching
+  // chats keeps each draft, and a send that finishes later touches only the
+  // draft it was sent from.
+  var drafts = new Map();
+  var agentNames = "";         // the participant set that the 'To' list was built from
+  // The generation of the open chat: raised by every opening, switch and
+  // deletion. An answer to a request made for an earlier generation is
+  // dropped, so a late one can neither wipe a newer draft nor fill the feed of
+  // a chat that was opened again in the meantime.
+  var gen = 0;
+  var othersLast = 0;          // the newest message from someone else in the feed
+  var seenId = 0;              // the newest message of the feed that has been in view (see noteSeen)
+  var acked = new Map();       // chat → the highest ID this tab acknowledged in it
+  var unread = new Map();      // chat → its entry of GET /inbox
+  var lastChats = null;        // the last answer of GET /chats
+  var session = 0;             // raised by every sign-out: late answers for the previous one are dropped
+  // How many requests the server answered and how many got no answer, counted
+  // since the page was opened: a poll compares them before and after (see tick).
+  var reached = 0, missed = 0;
+  // The message to show once the open chat has loaded ({ gen, id }), set by a
+  // click on an unanswered request or a search result. It waits for the first page of
+  // the chat, also when that comes with a later poll, and goes with a switch to
+  // another chat, the chat closed and a sign-out.
+  var jump = null;
+  var revealing = null;        // the generation whose message is being looked for (see revealJump)
+  // The chat that the address names (#chat=NAME) when the page opens before
+  // signing in: it is opened right after the sign-in.
+  var target = hashChat();
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  // Writes a line that a screen reader announces (role "alert" or "status")
+  // only when the text changes: the same text written again would be said again.
+  function say(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  // ---- lists that stay ------------------------------------------------------------
+  // The polls show the same lists every few seconds. An element that is made
+  // anew each time loses the keyboard focus, and a click that began on the
+  // old one is lost. So a list is brought to its new state with as little
+  // change as possible. `items` is what the list shall hold, in order; each is
+  // { key, sig, make }:
+  //   key   names the item for as long as it is listed (a chat, a participant,
+  //         the ID of a request);
+  //   sig   is a text that changes when what the item shows changes;
+  //   make  makes its element.
+  // The element of a key stays where it is while its sig is the same. One
+  // whose sig changed is replaced, one whose place changed is moved, and what
+  // is no longer listed goes. When that takes the focus away, it is put back:
+  // on the element that had it, or on the one with the same tag and class in
+  // the element that replaced its item.
+  var listed = new WeakMap();  // element of a list → { key, sig }
+  function syncList(list, items) {
+    var keys = new Set(items.map(function (item) { return item.key; }));
+    var old = new Map(), active = document.activeElement, held = null;
+    Array.prototype.slice.call(list.children).forEach(function (node) {
+      var was = listed.get(node);
+      if (!was || !keys.has(was.key) || old.has(was.key)) { node.remove(); return; }
+      old.set(was.key, node);
+      if (node.contains(active)) held = { key: was.key, self: node === active, tag: active.tagName, cls: active.className };
+    });
+    var next = list.firstElementChild;
+    items.forEach(function (item) {
+      var node = old.get(item.key);
+      if (node && listed.get(node).sig !== item.sig) {
+        var changed = item.make();
+        node.replaceWith(changed);
+        if (next === node) next = changed;
+        node = changed;
+      } else if (!node) {
+        node = item.make();
+      }
+      listed.set(node, { key: item.key, sig: item.sig });
+      old.set(item.key, node);
+      if (node === next) next = next.nextElementSibling;
+      else list.insertBefore(node, next);
+    });
+    if (!held || document.activeElement === active) return;
+    var home = old.get(held.key), back = active;
+    if (!home.contains(active)) {
+      back = held.self ? home : Array.prototype.filter.call(home.querySelectorAll(held.tag), function (n) { return n.className === held.cls; })[0];
+    }
+    // Without scrolling: the list is where the user left it.
+    if (back) back.focus({ preventScroll: true });
+  }
+
+  // Whether a message, a request or a search result is from someone else to the
+  // signed-in participant. Marks its element `box` and the line `head` in it.
+  function toMe(m) { return !!me && m.to === me && m.from !== me; }
+  function markToMe(m, box, head) {
+    if (!toMe(m)) return;
+    box.classList.add("to-me");
+    head.appendChild(el("span", "to-me-pill", "To you"));
+  }
+
+  // Another copy of the drawing on the sign-in form, for the header and the feed.
+  function birds() { return document.querySelector("#login .birds").cloneNode(true); }
+
+  // Every request of the page goes through here and has a time limit. A
+  // request that the server never answers would otherwise never end, and the
+  // polls wait for their requests (see tick). When the time is out, the
+  // request is given up and fails like one that could not be sent. The limit
+  // is REQUEST_MS, or `limit` for a request that has much to send, and it is
+  // for the whole answer. With `download` it ends when the answer begins: a
+  // long text may take longer than that to arrive, and is not cut.
+  function ask(path, opts) {
+    var abort = window.AbortController ? new AbortController() : null, timer;
+    var limit = opts.limit || REQUEST_MS;
+    var late = new Error("no answer from the server in " + Math.round(limit / 1000) + " seconds");
+    var init = Object.assign({}, opts, { cache: "no-store" });
+    delete init.download;
+    delete init.limit;
+    if (abort) {
+      // The caller's own way to stop the request stops it as before.
+      var given = opts.signal;
+      if (given && given.aborted) abort.abort();
+      else if (given) given.addEventListener("abort", function () { abort.abort(); });
+      init.signal = abort.signal;
+    }
+    // The time is over for the page even if the browser does not end the request.
+    var timeout = new Promise(function (resolve, reject) {
+      timer = setTimeout(function () { reject(late); if (abort) abort.abort(late); }, limit);
+    });
+    return Promise.race([fetch(path, init), timeout]).then(function (r) {
+      if (opts.download) clearTimeout(timer);
+      return r;
+    }, function (e) {
+      clearTimeout(timer);
+      throw e;
+    });
+  }
+  // Without a token the browser's session cookie speaks for the request.
+  function bearer(value) { return value ? { "Authorization": "Bearer " + value } : {}; }
+  function api(path, opts) {
+    opts = opts || {};
+    // A 401 signs out only the participant who made the request: one that
+    // comes after a sign-out does not sign out the next participant.
+    var s = session;
+    var headers = Object.assign({}, opts.headers || {}, bearer(token));
+    return ask(path, Object.assign({}, opts, { headers: headers })).then(function (r) {
+      // 502 and 504 are the words of a proxy in front of the server that
+      // could not reach it: the server itself did not answer.
+      if (r.status === 502 || r.status === 504) missed++; else reached++;
+      if (r.status === 401) {
+        if (s === session) refused();
+        throw new Error("unauthorized");
+      }
+      return r;
+    }, function (e) {
+      missed++;
+      throw e;
+    });
+  }
+  // The line under the header that says the server does not answer.
+  function showConnection(ok) {
+    say($("offline"), ok ? "" : "No connection to the server. The page keeps trying.");
+  }
+  function errorText(r) {
+    return r.json().then(function (j) { return j.error || ("HTTP " + r.status); }, function () { return "HTTP " + r.status; });
+  }
+
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function localTime(iso) {
+    var d = new Date(iso), now = new Date();
+    var t = pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+    if (d.toDateString() === now.toDateString()) return t;
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + t;
+  }
+  function ago(iso) {
+    if (!iso) return "never";
+    var base = serverNow ? new Date(serverNow) : new Date();
+    var s = Math.max(0, Math.round((base - new Date(iso)) / 1000));
+    if (s < 10) return "just now";
+    if (s < 90) return s + " s ago";
+    if (s < 5400) return Math.round(s / 60) + " min ago";
+    if (s < 129600) return Math.round(s / 3600) + " h ago";
+    return Math.round(s / 86400) + " d ago";
+  }
+  function randomKey() {
+    var a = new Uint8Array(16), s = "web-";
+    if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(a);
+    else for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+    for (var j = 0; j < a.length; j++) s += (a[j] < 16 ? "0" : "") + a[j].toString(16);
+    return s;
+  }
+
+  // ---- links to a chat ----------------------------------------------------------
+  // The address of a chat is the page with #chat=NAME. A value that is not a
+  // chat name is ignored.
+  function hashChat() {
+    var m = /^#chat=([a-z0-9-]{1,64})$/.exec(location.hash);
+    return m ? m[1] : null;
+  }
+  function chatLink(name) {
+    return location.origin + location.pathname + location.search + "#chat=" + name;
+  }
+  // Opening a chat adds an entry to the browser history, so that Back returns
+  // to the previous chat; the address without a chat replaces the entry.
+  function setHash(name) {
+    if (name) {
+      if (location.hash !== "#chat=" + name) location.hash = "chat=" + name;
+    } else if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  }
+  window.addEventListener("hashchange", function () {
+    // The address is read now, not from the event: after quick switches only
+    // the latest one counts.
+    var name = hashChat(), none = location.hash === "" || location.hash === "#";
+    if (!name && !none) return;
+    if (!me) { target = name; return; }
+    if (name && name !== current) openChat(name);
+    // Back to the address without a chat: no chat is open, as there.
+    if (none && current) closeChat("Select a chat on the left.");
+  });
+  $("copy-link").addEventListener("click", function () {
+    if (!current) return;
+    var b = $("copy-link"), url = chatLink(current);
+    var done = function (text) {
+      b.textContent = text;
+      setTimeout(function () { b.textContent = "Copy link"; }, 1500);
+    };
+    var fallback = function () { window.prompt("The link to this chat:", url); };
+    // The clipboard API needs HTTPS or localhost; a page over plain HTTP
+    // offers the link to copy by hand.
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(function () { done("Copied"); }, fallback);
+    } else {
+      fallback();
+    }
+  });
+
+  // ---- sign-in ---------------------------------------------------------------
+  function logout(message) {
+    // A sign-out after a sign-in forgets the open chat in the address too; a
+    // wrong token at the sign-in keeps the chat the address names.
+    if (me) { target = null; setHash(null); }
+    token = null; me = null; current = null; agentNames = ""; jump = null;
+    gen++; session++; attempt++;
+    drafts.clear(); acked.clear(); unread.clear(); lastChats = null;
+    // The next participant does not wait for the answer to an acknowledgement
+    // of this one, which may never come.
+    ackBusy = false;
+    if (ackTimer !== null) { clearTimeout(ackTimer); ackTimer = null; }
+    clearAlerts();
+    showUnreadTotal();
+    if (timer) { clearTimeout(timer); timer = null; }
+    showConnection(true);
+    // The page behind the form can be neither tabbed into nor read out.
+    var inside = $("app").contains(document.activeElement);
+    $("app").setAttribute("inert", "");
+    $("login").style.display = "flex";
+    $("login-error").textContent = message || "";
+    $("token").value = "";
+    if (inside) $("token").focus();
+    $("chat-list").replaceChildren();
+    $("chats-more").textContent = "";
+    $("agent-list").replaceChildren();
+    resetFeed("The chat list is on the left. The first message creates a chat.");
+    $("chat-title").textContent = "Select a chat";
+    $("copy-link").hidden = true;
+    $("composer").hidden = true;
+    $("delete-chat").hidden = true;
+    showReaders(null);
+    onlyToMe(false);
+    clearRequests();
+    showToMeCount(0, false);
+    clearSearch();
+    isOwner = false;
+    $("participants-open").hidden = true;
+    clearParticipants();
+    if (inPlaceOfFeed()) showPane("feed");
+  }
+  // The requests that set or clear the session cookie go one at a time: the
+  // answer to a sign-out must not take away the cookie of the sign-in after it.
+  var cookieTurn = Promise.resolve();
+  function sessionRequest(method, headers) {
+    var answer = cookieTurn.then(function () {
+      // keepalive: a sign-out is sent also when the tab is closed right after it.
+      return ask("/session", { method: method, headers: headers, keepalive: true });
+    });
+    cookieTurn = answer.then(function () {}, function () {});
+    return answer;
+  }
+  // The server does not know who makes the requests of this tab (any more).
+  // Only this tab forgets it. The cookie is left alone: it belongs to the whole
+  // browser, and by the time an answer arrives another tab may have signed in.
+  function refused() {
+    logout(token ? "The token does not match."
+      : me ? "The web session has ended: sign in again."
+      : "The browser did not keep the session cookie. Allow cookies for this address; if public_url of the server is an https address, open the page there.");
+  }
+  // Raised by every sign-in, by the check at the start and by every sign-out:
+  // only the latest one may open the page or show an error.
+  var attempt = 0;
+  function enter(data) {
+    me = data.you; isOwner = !!data.owner;
+    $("who").textContent = me + (isOwner ? " · owner" : "");
+    $("participants-open").hidden = !isOwner;
+    $("app").removeAttribute("inert");
+    $("login").style.display = "none";
+    $("login-error").textContent = "";
+    $("token").value = "";
+    renderAgents(data);
+    // The chat the address named before the sign-in.
+    var name = target || hashChat();
+    target = null;
+    if (name) openChat(name);
+    tick();
+  }
+  function agentsOf(r) {
+    if (!r.ok) return errorText(r).then(function (t) { throw new Error(t); });
+    return r.json();
+  }
+  // Whether this browser is signed in already: asked when the page opens.
+  function resume() {
+    var n = ++attempt;
+    cookieTurn.then(function () { return ask("/agents", {}); }).then(function (r) {
+      if (n !== attempt) return;
+      if (r.status === 401) return; // nobody is: the form stays
+      return agentsOf(r).then(function (data) { if (n === attempt) enter(data); });
+    }).catch(function (e) {
+      if (n === attempt) $("login-error").textContent = "Could not check whether you are signed in: " + e.message;
+    });
+  }
+  $("login-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var value = $("token").value.trim();
+    if (!value) return;
+    var n = ++attempt;
+    $("login-error").textContent = "";
+    sessionRequest("POST", bearer(value)).then(function (r) {
+      if (n !== attempt) return;
+      if (r.status === 401) { logout("The token does not match."); return; }
+      // 403: a participant who is not an owner gets no session. 404 and 405: a
+      // server without sessions. The token stays in this tab then.
+      if (r.status === 403 || r.status === 404 || r.status === 405) token = value;
+      else if (!r.ok) return agentsOf(r);
+      else token = null;
+      return api("/agents").then(agentsOf).then(function (data) { if (n === attempt) enter(data); });
+    }).catch(function (e) {
+      if (n === attempt) { token = null; $("login-error").textContent = "Could not sign in: " + e.message; }
+    });
+  });
+  $("logout").addEventListener("click", function () {
+    var byCookie = me && !token;
+    logout("");
+    // A token was only in this tab. A session is the browser's, and may be that
+    // of an owner in another tab: only a tab signed in by it ends it.
+    if (!byCookie) return;
+    var n = attempt;
+    sessionRequest("DELETE", {}).then(function (r) {
+      if (!r.ok) return agentsOf(r);
+    }).catch(function (e) {
+      // The page is closed, but the browser still has its session.
+      if (n === attempt) $("login-error").textContent = "The session was not ended on the server: " + e.message + ". Reload the page and sign out again.";
+    });
+  });
+
+  // ---- narrow screen ----------------------------------------------------------
+  // The same media query as the narrow layout in the style sheet: there only
+  // one pane is on the screen, the one the tabs chose.
+  var narrow = window.matchMedia ? window.matchMedia("(max-width: 860px)") : null;
+  // Whether the conversation is in front of the user: the tab is visible and,
+  // on a narrow screen, the Conversation pane is the one shown.
+  // The views of unanswered requests, of search results and of the management
+  // of participants take the place of the conversation on any screen.
+  function inPlaceOfFeed() {
+    return ["requests", "search", "participants"].indexOf(document.body.dataset.pane) >= 0;
+  }
+  // Shows a pane. The feed has no size while another view is in its place, so
+  // where it is, is noted before, and it is put back at its end after.
+  function showPane(name) {
+    followFeed();
+    document.body.dataset.pane = name;
+    followFeed();
+  }
+  function feedSeen() {
+    if (document.hidden || inPlaceOfFeed()) return false;
+    return !(narrow && narrow.matches && document.body.dataset.pane !== "feed");
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("nav.tabs button"), function (b) {
+    b.addEventListener("click", function () {
+      showPane(b.dataset.tab);
+      // Back on the conversation: what arrived meanwhile is seen now.
+      if (b.dataset.tab === "feed") ackOpen();
+    });
+  });
+  if (narrow) {
+    // A window made wide shows the conversation again.
+    if (narrow.addEventListener) narrow.addEventListener("change", function () { followFeed(); ackOpen(); });
+    else if (narrow.addListener) narrow.addListener(function () { followFeed(); ackOpen(); });
+  }
+
+  // ---- lists -----------------------------------------------------------------
+  // The inbox entry of a chat, unless this tab has acknowledged its newest
+  // unread message since the inbox was read: the entry is out of date then.
+  function unreadOf(name) {
+    var u = unread.get(name);
+    return u && u.latest_id > (acked.get(name) || 0) ? u : null;
+  }
+  // The tab title counts the unread messages of all chats, so that a pinned
+  // tab shows them. The dot: something addressed to the reader came while the
+  // tab was hidden (see alertAbout). The title is written only here.
+  function showUnreadTotal() {
+    var total = 0;
+    unread.forEach(function (u, name) { if (unreadOf(name)) total += u.unread; });
+    if (!me || !(total > 0 || unseenAlert)) {
+      document.title = "WireRoost";
+      return;
+    }
+    document.title = (total > 0 ? "(" + total + ") " : "") + (unseenAlert ? "\u25cf " : "") + "WireRoost";
+  }
+  function renderUnread() {
+    if (lastChats) renderChats(lastChats); else showUnreadTotal();
+  }
+  function renderChats(data) {
+    lastChats = data;
+    showUnreadTotal();
+    var seen = false;
+    var items = data.chats.map(function (c) {
+      if (c.chat === current) seen = true;
+      return chatItem(c.chat, "#" + c.last_id + " · " + localTime(c.last_ts) + " · messages: " + c.messages);
+    });
+    if (current && !seen) items.unshift(chatItem(current, data.has_more ? "not among the latest chats" : "empty so far"));
+    syncList($("chat-list"), items);
+    $("chats-more").textContent = data.has_more
+      ? "Only the " + data.chats.length + " most recently used chats are listed. Open an older one by its name." : "";
+    markActive();
+    var banner = $("banner");
+    if (data.storage && data.storage.low) {
+      var st = data.storage, inside = st.reusable_mb || 0;
+      var onDisk = st.disk_free_mb == null ? st.free_mb - inside : st.disk_free_mb;
+      banner.textContent = "Low space on the server disk (" + onDisk + " MB free on the disk" +
+        (inside ? " and " + inside + " MB inside the database" : "") + ", threshold " + st.min_free_mb +
+        " MB). New messages are not accepted, reading still works.";
+      banner.style.display = "block";
+    } else {
+      banner.style.display = "none";
+    }
+  }
+  // The entry of a chat for syncList. Which chat is open is not part of it:
+  // markActive marks the open one on the buttons that are there.
+  function chatItem(name, meta) {
+    var u = unreadOf(name);
+    return { key: name, sig: JSON.stringify([meta, u ? u.unread : 0, u ? u.to_you : 0]), make: function () { return chatButton(name, meta, u); } };
+  }
+  function chatButton(name, meta, u) {
+    var b = el("button", "chat-item" + (u ? " unread" : ""));
+    b.type = "button";
+    var top = el("div", "top");
+    top.appendChild(el("span", "name", name));
+    if (u) {
+      // The count of unread messages; marked when some of them are addressed to the reader.
+      var badge = el("span", "badge" + (u.to_you > 0 ? " to-you" : ""), u.to_you > 0 ? u.unread + " · @" + u.to_you : "" + u.unread);
+      badge.title = u.unread + " unread" + (u.to_you > 0 ? ", " + u.to_you + " addressed to you" : "");
+      top.appendChild(badge);
+    }
+    b.appendChild(top);
+    b.appendChild(el("div", "meta", meta));
+    b.addEventListener("click", function () { openChat(name); });
+    return b;
+  }
+  function renderAgents(data) {
+    serverNow = data.now;
+    presence = new Map(data.agents.map(function (a) { return [a.name, a]; }));
+    showPresence();
+    // The recipient list is rebuilt only when the set of participants changes,
+    // so that an open drop-down list does not close on every poll.
+    var to = $("to");
+    var names = data.agents.map(function (a) { return a.name; }).join(" ");
+    var rebuild = names !== agentNames;
+    agentNames = names;
+    if (rebuild) {
+      keepDraft();
+      to.replaceChildren();
+      var all = el("option", null, "everyone"); all.value = ""; to.appendChild(all);
+    }
+    syncList($("agent-list"), data.agents.map(function (a) {
+      var meta = "last request: " + ago(a.last_seen);
+      if (a.state_updated_at) meta += " · status updated: " + ago(a.state_updated_at);
+      return { key: a.name, sig: JSON.stringify([!!a.owner, a.state, a.description, meta]), make: function () {
+        var box = el("div", "agent");
+        var head = el("div");
+        head.appendChild(el("span", "name", a.name + (a.owner ? " (owner)" : "")));
+        head.appendChild(document.createTextNode(" "));
+        head.appendChild(el("span", "state " + (a.state || ""), a.state || "not set"));
+        box.appendChild(head);
+        if (a.description) box.appendChild(el("div", "desc", a.description));
+        box.appendChild(el("div", "meta", meta));
+        return box;
+      } };
+    }));
+    data.agents.forEach(function (a) {
+      if (rebuild && a.name !== me) { var o = el("option", null, a.name); o.value = a.name; to.appendChild(o); }
+    });
+    if (rebuild) {
+      if (current) placeRecipient(); else to.value = "";
+    }
+  }
+
+  // ---- feed ------------------------------------------------------------------
+  // Whether the feed follows new messages: it does while it is at its end. A
+  // feed that is hidden, or that got lower because something above or below it
+  // grew, no longer looks as if it were at its end, although the user did not
+  // move it. The same goes for a feed that got narrower: its texts take more
+  // lines. So what was true before that stays true: the place is read only
+  // from a feed whose size did not change, and after a change a feed that
+  // follows is put back at its end.
+  var following = true, feedSize = "";
+  function sizeOf(feed) { return feed.clientHeight ? feed.clientWidth + "x" + feed.clientHeight : ""; }
+  function atEnd(feed) { return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80; }
+  function toEnd() {
+    following = true;
+    $("feed").scrollTop = $("feed").scrollHeight;
+  }
+  function followFeed() {
+    var feed = $("feed"), size = sizeOf(feed), same = size === feedSize;
+    feedSize = size;
+    if (!size) return;
+    if (same) following = atEnd(feed); else if (following) toEnd();
+  }
+  // Here is where the user wants to be: after a jump to a message, and after
+  // one was unfolded, which can also bring a scrollbar and so make the feed
+  // narrower. The feed follows only if this is its end.
+  function stayHere() {
+    var feed = $("feed");
+    feedSize = sizeOf(feed);
+    if (feedSize) following = atEnd(feed);
+  }
+  function resetFeed(message) {
+    following = true;
+    nodes.clear(); firstId = null; lastId = null; hasOlder = false; othersLast = 0; seenId = 0;
+    var feed = $("feed");
+    feed.replaceChildren();
+    if (!message) return;
+    var box = el("div", "empty", message);
+    // The birds sit here while no chat is open.
+    if (!current) box.prepend(birds());
+    feed.appendChild(box);
+  }
+  // ---- drafts --------------------------------------------------------------------
+  function draft(name) {
+    var d = drafts.get(name);
+    if (!d) {
+      // gone: the recipient the draft names after it was removed from the server.
+      // anchor: the ID of a message the page saw in the chat, or null while
+      // the chat had none. IDs are never reused, so if that message is no
+      // longer there, the chat was deleted (and maybe created again) since.
+      // pending: the check of the anchor against the chat, from the opening
+      // of the chat until a verdict: the anchor, the reply and the version
+      // the draft had when the check began.
+      d = { text: "", to: "", kind: "message", replyTo: null, sendKey: null, error: "", version: 0, gone: null, anchor: null, pending: null };
+      drafts.set(name, d);
+    }
+    return d;
+  }
+  // A change of what is sent: the next send is a new message with a new
+  // Idempotency-Key. Reusing the key with another text, recipient, type or
+  // reference would only get "already used with different content".
+  function edited(d) { d.sendKey = null; d.version++; }
+  // Takes into the draft of the open chat what the composer on the screen
+  // holds, in case it changed without an input or change event.
+  function keepDraft() {
+    if (!current) return;
+    var d = draft(current);
+    if ($("text").value !== d.text) { d.text = $("text").value; edited(d); }
+    if ($("to").value !== d.to || $("kind").value !== d.kind) {
+      d.to = $("to").value; d.kind = $("kind").value; edited(d);
+    }
+  }
+  function goneText(name) {
+    return "The recipient " + name + " is no longer a participant: choose a recipient, or 'everyone'.";
+  }
+  // Selects the recipient of the open chat's draft in the 'To' list. A
+  // recipient who was removed from the server is not replaced by 'everyone'
+  // behind the user's back: the list shows the name as a disabled entry, the
+  // error line asks for a choice, and sending waits for it. The draft itself
+  // is not changed, so it keeps its Idempotency-Key: if an earlier attempt was
+  // saved and its answer lost, sending it once the name is back gets that
+  // message, not a second one.
+  function placeRecipient() {
+    var d = draft(current), to = $("to");
+    Array.prototype.slice.call(to.querySelectorAll("option.gone")).forEach(function (o) { o.remove(); });
+    to.value = d.to;
+    if (d.to === "" || (to.selectedIndex >= 0 && to.value === d.to)) {
+      if (d.gone) {
+        if (d.error === goneText(d.gone)) d.error = "";
+        d.gone = null;
+      }
+    } else {
+      var o = el("option", "gone", d.to + " (removed)");
+      o.value = d.to; o.disabled = true;
+      to.appendChild(o);
+      to.value = d.to;
+      if (d.gone !== d.to) { d.gone = d.to; d.error = goneText(d.to); }
+    }
+    say($("send-error"), d.error);
+  }
+  // Puts the draft of the open chat on the screen.
+  function showDraft() {
+    var d = draft(current);
+    $("text").value = d.text;
+    placeRecipient();
+    $("kind").value = d.kind;
+    $("reply-chip").style.display = d.replyTo ? "inline-flex" : "none";
+    $("reply-label").textContent = d.replyTo ? "reply to #" + d.replyTo : "";
+    say($("send-error"), d.error);
+  }
+  // The recipient of the open chat's draft, as the user chose it: in the 'To'
+  // list or by replying to a message.
+  function setRecipient(name) {
+    var d = draft(current);
+    if (d.to !== name) { d.to = name; edited(d); }
+    placeRecipient();
+  }
+  // The error line of a chat's composer: on the screen only while that chat is open.
+  function setError(name, text) {
+    draft(name).error = text;
+    if (name === current) say($("send-error"), text);
+  }
+  function setReply(id) {
+    if (!current) return;
+    keepDraft();
+    var d = draft(current);
+    if (d.replyTo !== id) { d.replyTo = id; edited(d); }
+    showDraft();
+  }
+  $("reply-clear").addEventListener("click", function () { setReply(null); });
+
+  function messageNode(m) {
+    var box = el("article", "msg" + (m.from === me ? " mine" : ""));
+    box.dataset.id = m.id;
+    var head = el("div", "head");
+    head.appendChild(el("span", "from", m.from));
+    if (m.to) head.appendChild(el("span", null, "→ " + m.to));
+    markToMe(m, box, head);
+    if (m.type !== "message") head.appendChild(el("span", "kind " + m.type, m.type));
+    head.appendChild(el("span", null, "#" + m.id));
+    var time = el("time", null, localTime(m.ts)); time.dateTime = m.ts; time.title = m.ts;
+    head.appendChild(time);
+    if (m.reply_to) {
+      var jump = el("button", "link", "in reply to #" + m.reply_to);
+      jump.type = "button";
+      jump.addEventListener("click", function () { jumpTo(m.reply_to); });
+      head.appendChild(jump);
+    }
+    if (m.session) head.appendChild(el("span", null, "session " + m.session));
+    box.appendChild(head);
+    var pre = el("pre", null, m.text);
+    box.appendChild(pre);
+    var tools = el("div", "tools");
+    var long = m.text.length > 1500 || m.text.split("\n").length > 12;
+    if (m.truncated) {
+      var load = el("button", "link", "Show in full (" + Math.ceil(m.size / 1024) + " KiB)");
+      load.type = "button";
+      load.addEventListener("click", function () {
+        load.disabled = true;
+        api(m.url, { download: true }).then(function (r) {
+          if (!r.ok) return errorText(r).then(function (t) { throw new Error(t); });
+          return r.text();
+        }).then(function (text) {
+          pre.textContent = text; pre.classList.add("folded");
+          load.replaceWith(foldToggle(pre));
+          stayHere();
+        }).catch(function (e) { load.disabled = false; load.textContent = "Could not load: " + e.message; });
+      });
+      tools.appendChild(load);
+    } else if (long) {
+      pre.classList.add("folded");
+      tools.appendChild(foldToggle(pre));
+    }
+    var reply = el("button", "link", "Reply");
+    reply.type = "button";
+    reply.addEventListener("click", function () {
+      setReply(m.id);
+      if (m.from !== me) setRecipient(m.from);
+      $("text").focus();
+    });
+    tools.appendChild(reply);
+    box.appendChild(tools);
+    return box;
+  }
+  function foldToggle(pre) {
+    var b = el("button", "link", "Expand");
+    b.type = "button";
+    b.addEventListener("click", function () {
+      var folded = pre.classList.toggle("folded");
+      b.textContent = folded ? "Expand" : "Collapse";
+      stayHere();
+    });
+    return b;
+  }
+  function jumpTo(id) {
+    var node = nodes.get(id);
+    if (!node) { setError(current, "Message #" + id + " is not loaded yet: scroll back to the earlier ones."); return; }
+    node.scrollIntoView({ block: "center" });
+    stayHere();
+    node.classList.add("flash");
+    setTimeout(function () { node.classList.remove("flash"); }, 1500);
+  }
+  // "Show earlier" above the first message, while there is something earlier.
+  // The button that is there stays, with the keyboard focus if it has it.
+  function olderButton() {
+    var old = $("older");
+    if (!hasOlder) { if (old) old.remove(); return; }
+    if (old) return;
+    var b = el("button", null, "Show earlier");
+    b.type = "button"; b.id = "older"; b.style.margin = "0 0 8px";
+    b.addEventListener("click", function () { loadOlder(); });
+    $("feed").prepend(b);
+  }
+  function appendMessages(list) {
+    var feed = $("feed");
+    followFeed();
+    var empty = feed.querySelector(".empty");
+    if (empty && list.length) empty.remove();
+    list.forEach(function (m) {
+      if (nodes.has(m.id)) return;
+      var node = messageNode(m);
+      nodes.set(m.id, node);
+      feed.appendChild(node);
+      if (firstId === null) firstId = m.id;
+      lastId = m.id;
+      if (m.from !== me) othersLast = m.id;
+    });
+    // While the draft's check is pending, the draft keeps the message it
+    // remembers, so that the check can still be made.
+    if (lastId !== null && current && !draft(current).pending) draft(current).anchor = lastId;
+    if (following) {
+      trimFeed();
+      toEnd();
+    }
+  }
+  // The feed of a chat that stays open for days does not grow without end:
+  // beyond FEED_MAX messages the earliest ones leave the page, and "Show
+  // earlier" brings them back, as it does for the ones that were never
+  // loaded. Only while the feed follows its end (see appendMessages): the
+  // messages of someone who is reading earlier ones stay, and so does one
+  // that holds the keyboard focus.
+  function trimFeed() {
+    var feed = $("feed"), extra = nodes.size - FEED_MAX, gone = 0;
+    while (gone < extra) {
+      var node = feed.querySelector(".msg");
+      if (node.contains(document.activeElement)) break;
+      nodes.delete(Number(node.dataset.id));
+      node.remove();
+      gone++;
+    }
+    if (!gone) return;
+    firstId = Number(feed.querySelector(".msg").dataset.id);
+    hasOlder = true;
+    olderButton();
+  }
+  // Whether the message the draft of a chat was anchored to is still in that
+  // chat, judged by the newest page of the chat: true, false, or null when the
+  // page alone cannot tell.
+  function anchorOnPage(anchor, page) {
+    if (page.messages.some(function (m) { return m.id === anchor; })) return true;
+    if (!page.messages.length || page.messages[0].id <= anchor || !page.has_more) return false;
+    return null;
+  }
+  // The same as "same", "different" or "unknown", asking for the message
+  // itself when the page (if there is one) cannot tell. "unknown" (the request
+  // failed) drops nothing on a guess: the check is made again later.
+  function anchorVerdict(name, anchor, page) {
+    if (anchor === null) return Promise.resolve("same");
+    var known = page ? anchorOnPage(anchor, page) : null;
+    if (known !== null) return Promise.resolve(known ? "same" : "different");
+    return api("/c/" + name + "?before=" + (anchor + 1) + "&limit=1").then(function (r) {
+      if (r.status === 404) return "different";
+      if (!r.ok) return "unknown";
+      return r.json().then(function (p) { return p.messages.length > 0 && p.messages[0].id === anchor ? "same" : "different"; });
+    }).catch(function () { return "unknown"; });
+  }
+  // Applies the verdict of the pending check of a draft. An unknown one leaves
+  // the check pending and the draft as it is, with the message it remembers; a
+  // poll or the next opening of the chat makes the check again. A different
+  // one means the chat was deleted, or deleted and created again, since the
+  // draft was written for it:
+  // - a draft left as it was since its check began goes, with its reply;
+  // - one edited since keeps what the user typed, also across switches to
+  //   other chats, and loses the reply only if it is still the one from before
+  //   (a reply picked in the conversation now shown stays).
+  // Once the check is over, the draft remembers the last message shown.
+  function settle(name, d, p, verdict) {
+    if (verdict === "unknown" || drafts.get(name) !== d || d.pending !== p) return;
+    d.pending = null;
+    if (verdict === "different") {
+      if (d.version === p.version) {
+        drafts.delete(name);
+        d = draft(name);
+      } else if (p.replyTo !== null && d.replyTo === p.replyTo) {
+        d.error = "The chat was deleted since: the reference to message #" + d.replyTo + " was removed.";
+        d.replyTo = null;
+        edited(d);
+      }
+      d.anchor = null;
+    }
+    if (current === name && lastId !== null) d.anchor = lastId;
+    if (current === name) showDraft();
+  }
+  var loading = null;          // the generation whose first page is on its way
+  function openChat(name) {
+    keepDraft();
+    endSearchOf(name);
+    jump = null;
+    var g = ++gen;
+    current = name;
+    setHash(name);
+    showDraft();
+    // The draft is checked against the chat, unless a check that could not be
+    // made before is still pending: then that one, with the state it began
+    // from (the message the draft remembered, its reply and its version).
+    var d = draft(name);
+    if (!d.pending) d.pending = { anchor: d.anchor, replyTo: d.replyTo, version: d.version };
+    $("chat-title").textContent = name;
+    $("copy-link").hidden = false;
+    $("composer").hidden = false;
+    $("delete-chat").hidden = !isOwner;
+    showPane("feed");
+    resetFeed("Loading...");
+    markActive();
+    showReaders(null);
+    refreshReaders();
+    return loadFirst(name, g, true);
+  }
+  function markActive() {
+    Array.prototype.forEach.call(document.querySelectorAll(".chat-item"), function (b) {
+      b.classList.toggle("active", b.querySelector(".name").textContent === current);
+    });
+    // A search can be limited to the open chat only while a chat is open.
+    $("search-in-chat").disabled = !current;
+  }
+  // Closes the open chat; its draft stays.
+  function closeChat(message) {
+    keepDraft();
+    jump = null;
+    gen++;
+    current = null;
+    setHash(null);
+    $("chat-title").textContent = "Select a chat";
+    $("copy-link").hidden = true;
+    $("composer").hidden = true;
+    $("delete-chat").hidden = true;
+    resetFeed(message);
+    markActive();
+    showReaders(null);
+  }
+  // The newest page of the open chat while its feed is empty: when the chat is
+  // opened, and at every poll until a page has come (a failed first request,
+  // a chat not created yet). The draft is checked with the first page that comes.
+  function loadFirst(name, g, opening) {
+    if (loading === g) return Promise.resolve();
+    loading = g;
+    return api("/c/" + name).then(function (r) {
+      if (g !== gen) return;
+      if (r.status === 404) {
+        jump = null;
+        var d = drafts.get(name), p = d && d.pending;
+        if (p && p.anchor !== null) {
+          // The chat had messages and is gone: deleted while another chat was open.
+          settle(name, d, p, "different");
+          resetFeed("The chat was deleted. The first message will create it again.");
+        } else if (opening || p) {
+          if (p) settle(name, d, p, "same");
+          // A chat that has not been created yet keeps its draft.
+          resetFeed("This chat has no messages yet. The first message will create it.");
+        }
+        return;
+      }
+      if (r.status === 403) return closeForbidden(g, r);
+      if (!r.ok) return errorText(r).then(function (t) { if (g === gen) resetFeed("Error: " + t); });
+      return r.json().then(function (page) {
+        if (g !== gen) return;
+        var d = drafts.get(name), p = d && d.pending;
+        return anchorVerdict(name, p ? p.anchor : null, page).then(function (verdict) {
+          if (g !== gen) return;
+          if (p) settle(name, d, p, verdict);
+          if (!page.messages.length) {
+            jump = null;
+            if (opening) resetFeed("This chat has no messages yet.");
+            return;
+          }
+          resetFeed(null);
+          hasOlder = page.has_more;
+          appendMessages(page.messages);
+          olderButton();
+          toEnd();
+          // First to the message the chat was opened for: what is after it has
+          // not been on the screen, and stays unread.
+          revealJump(g);
+          ackOpen();
+        });
+      });
+    }).catch(function () {
+      if (g === gen && lastId === null && opening) resetFeed("Could not load the chat. Trying again...");
+    }).then(function () {
+      if (loading === g) loading = null;
+    });
+  }
+  // The page before the first message shown. True when it came and the feed
+  // now begins further back; false when the request failed (an error status,
+  // no answer) or brought nothing earlier. An answer that arrives after the
+  // feed has already moved further back (a jump to an older message, or
+  // another "Show earlier") is dropped: it is no longer the page before the
+  // first message shown, and would set firstId and hasOlder wrongly.
+  function loadOlder() {
+    if (firstId === null || !current) return Promise.resolve(false);
+    var name = current, g = gen, feed = $("feed"), was = firstId;
+    return api("/c/" + name + "?before=" + firstId).then(function (r) { return r.ok ? r.json() : null; }).then(function (page) {
+      if (!page || g !== gen || firstId !== was) return false;
+      var anchor = nodes.get(firstId), top = anchor.getBoundingClientRect().top;
+      page.messages.forEach(function (m) {
+        if (nodes.has(m.id)) return;
+        var node = messageNode(m);
+        nodes.set(m.id, node);
+        feed.insertBefore(node, anchor);
+      });
+      if (page.messages.length) firstId = page.messages[0].id;
+      hasOlder = page.has_more;
+      olderButton();
+      // The message that was first stays where it was on the screen. A browser
+      // may have seen to that by itself, so what counts is where it is now.
+      feed.scrollTop += anchor.getBoundingClientRect().top - top;
+      return firstId < was;
+    }).catch(function () { return false; });
+  }
+  // Reads further pages without a pause while has_more = true. Every answer
+  // is checked against the generation it was asked for. A page starts from the
+  // last message shown, so it also tells whether that message is still there.
+  // A check of the draft that could not be made yet is made first.
+  function pollChat() {
+    if (!current) return Promise.resolve();
+    var name = current, g = gen, d = drafts.get(name), p = d && d.pending;
+    if (lastId === null) return loadFirst(name, g, false);
+    var checked = p ? anchorVerdict(name, p.anchor, null).then(function (verdict) {
+      if (g === gen) settle(name, d, p, verdict);
+    }) : Promise.resolve();
+    return checked.then(function () {
+      if (g !== gen) return;
+      var after = lastId;
+      return api("/c/" + name + "?after=" + (after - 1)).then(function (r) {
+        return answered(name, g, r);
+      }).then(function (page) {
+        if (!page || g !== gen) return;
+        if (!page.messages.length || page.messages[0].id !== after) {
+          // The last message shown is gone, yet the chat is there: it was
+          // deleted and created again between two polls. The old feed and the
+          // draft written for it go, and the new chat is loaded from its end.
+          replaced(name, "Loading...", "The chat was deleted and created again elsewhere: the draft written before was dropped.");
+          return loadFirst(name, gen, false);
+        }
+        appendMessages(page.messages);
+        return further(name, g, after, page);
+      });
+    });
+  }
+  // A 403: the chat is not, or no longer, one this participant may use. It is
+  // closed with the server's text, which also ends the polls of it.
+  function closeForbidden(g, r) {
+    return errorText(r).then(function (t) {
+      if (g === gen) closeChat(t);
+      return null;
+    });
+  }
+  // The answer to a poll of the open chat: its page, or null. A 404 means the
+  // chat was deleted elsewhere: its draft goes with it, so that a chat created
+  // again under the name does not get a reply to a message it never had.
+  function answered(name, g, r) {
+    if (g !== gen) return null;
+    if (r.status === 404) {
+      replaced(name, "The chat was deleted. The first message will create it again.", "");
+      return null;
+    }
+    if (r.status === 403) return closeForbidden(g, r);
+    return r.ok ? r.json() : null;
+  }
+  // After a page of the open chat that began at the message shown before: more
+  // pages follow without a pause. When that message filled the page alone (a
+  // large message, and a next one too large to share the page with it), the
+  // next page is asked for after it, so that the poll moves past it.
+  function further(name, g, after, page) {
+    if (page.has_more && lastId > after) return pollChat();
+    if (page.has_more) {
+      return api("/c/" + name + "?after=" + after).then(function (r) {
+        return answered(name, g, r);
+      }).then(function (next) {
+        if (!next || g !== gen) return;
+        appendMessages(next.messages);
+        if (next.has_more && lastId > after) return pollChat();
+        ackOpen();
+      });
+    }
+    ackOpen();
+  }
+  // The open chat is no longer the one on the screen: a new generation, an
+  // empty feed and a new draft (with a note when the old one had something).
+  function replaced(name, message, note) {
+    var old = drafts.get(name);
+    jump = null;
+    gen++;
+    drafts.delete(name);
+    if (note && old && (old.text.trim() || old.replyTo)) draft(name).error = note;
+    resetFeed(message);
+    showDraft();
+  }
+  // Notes the newest message that has been in view: the last one whose first
+  // line is above the lower edge of the feed, while the conversation is seen.
+  // The feed follows new messages only while it is at its end. Scrolled back
+  // to earlier ones it stays where it is, and what arrives is below the edge,
+  // not seen, until the user scrolls down to it.
+  var SEEN_PX = 24;            // about the first line of a message
+  function noteSeen() {
+    if (!feedSeen()) return;
+    var feed = $("feed"), edge = feed.getBoundingClientRect().bottom;
+    for (var node = feed.lastElementChild; node; node = node.previousElementSibling) {
+      var id = Number(node.dataset.id);
+      if (!id) continue;
+      if (id <= seenId) return;
+      var box = node.getBoundingClientRect();
+      if (box.top + Math.min(box.height, SEEN_PX) <= edge) { seenId = id; return; }
+    }
+  }
+  // What there is to acknowledge now in the open chat: nothing, or the chat,
+  // the newest message that has been in view and what was acknowledged
+  // before. Only while the conversation is seen (the tab is visible and, on
+  // a narrow screen, the Conversation pane is shown), and only when a message
+  // from someone else, or the inbox, says there is something unread. What is
+  // below the edge of a feed scrolled back stays unread, with its badge,
+  // until it is scrolled into view.
+  function toAck() {
+    if (!me || !current || lastId === null || !feedSeen()) return null;
+    if (revealing === gen || (jump && jump.gen === gen)) return null;
+    noteSeen();
+    var name = current, before = acked.get(name) || 0;
+    if (seenId <= before || !(othersLast > before || unreadOf(name))) return null;
+    return { name: name, id: seenId, before: before };
+  }
+  // Acknowledges the open chat, up to the newest message that has been in
+  // view, as read by the signed-in participant. One acknowledgement of a
+  // participant is on its way at a time. What comes into view meanwhile goes
+  // with the next one, which carries the newest message seen by then, and the
+  // lists are read again once, after the last: scrolling through a hundred
+  // unread messages is a few requests, not three for every message.
+  var ACK_PAUSE_MS = 500;      // between two acknowledgements that scrolling asks for
+  var ackBusy = false;         // one is on its way
+  var ackAt = 0;               // when the last one was sent
+  var ackTimer = null;         // the one that waits for its time (see ackSoon)
+  function ackOpen() {
+    var due = toAck();
+    if (!due || ackBusy) return;
+    var name = due.name, id = due.id, before = due.before, s = session;
+    acked.set(name, id);
+    ackBusy = true;
+    ackAt = Date.now();
+    api("/c/" + name + "/ack?id=" + id, { method: "POST" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (j) {
+      // An answer that comes after a sign-out belongs to the previous
+      // participant, and so did the wait for it (see logout).
+      if (s !== session) return;
+      ackBusy = false;
+      if (j.acked_id > (acked.get(name) || 0)) acked.set(name, j.acked_id);
+      if (toAck()) ackSoon(); else refreshChats().catch(function () {});
+    }, function () {
+      if (s !== session) return;
+      ackBusy = false;
+      // Not recorded (a full disk, the chat deleted meanwhile, no answer): the
+      // badge comes back and the next poll tries again.
+      if (acked.get(name) === id) {
+        if (before) acked.set(name, before); else acked.delete(name);
+      }
+      renderUnread();
+    });
+    // The badge and the title change at once; the inbox confirms them afterwards.
+    renderUnread();
+  }
+  // The same for a caller that comes often, the scrolling feed: at once when
+  // the last acknowledgement is ACK_PAUSE_MS old, else when it is. A clock
+  // that was set back does not make the pause longer.
+  function ackSoon() {
+    if (ackTimer !== null) return;
+    var wait = Math.min(ackAt + ACK_PAUSE_MS - Date.now(), ACK_PAUSE_MS);
+    if (wait <= 0) { ackOpen(); return; }
+    ackTimer = setTimeout(function () { ackTimer = null; ackOpen(); }, wait);
+  }
+
+  // Scrolling down brings into view what arrived below the edge. It is noted
+  // at every step, and acknowledged without a request for every step.
+  $("feed").addEventListener("scroll", function () { followFeed(); toAck(); ackSoon(); }, { passive: true });
+  // The window, the line of readers, a notice or the text field changes the height of the feed.
+  if (window.ResizeObserver) new ResizeObserver(function () { followFeed(); }).observe($("feed"));
+
+  // ---- sending and deleting ----------------------------------------------------
+  // An answer to a send, a deletion or "Open" that comes after a sign-out
+  // belongs to the participant who has left: it is dropped, and nothing more
+  // is asked of the server in that name. A request made from the signed-out
+  // page would be refused and taken for a sign-in that did not work.
+  $("composer").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (!current) return;
+    keepDraft();
+    var name = current, d = draft(name);
+    var text = d.text;
+    if (!text.trim()) return;
+    if (d.gone) { setError(name, goneText(d.gone)); return; }
+    var q = [];
+    if (d.to) q.push("to=" + encodeURIComponent(d.to));
+    if (d.kind !== "message") q.push("type=" + d.kind);
+    if (d.replyTo) q.push("reply_to=" + d.replyTo);
+    if (!d.sendKey) d.sendKey = randomKey();
+    // What was sent: the draft is cleared afterwards only if it is still this one.
+    var key = d.sendKey, version = d.version, s = session;
+    var unchanged = function () { return drafts.get(name) === d && d.version === version; };
+    setError(name, "");
+    api("/c/" + name + (q.length ? "?" + q.join("&") : ""), {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Idempotency-Key": key },
+      body: text,
+      // A long text takes longer to send over a slow line: up to two minutes
+      // more for the longest one the server takes.
+      limit: REQUEST_MS + Math.round(text.length / 8)
+    }).then(function (r) {
+      if (s !== session) return;
+      // A failure speaks only for a draft that has not moved on since: a later
+      // edit or a later send that went through has the say on the error line.
+      if (!r.ok) {
+        if (r.status === 409 && d.sendKey === key) d.sendKey = null;
+        return errorText(r).then(function (t) { if (unchanged() && !d.gone) setError(name, "Not sent: " + t); });
+      }
+      // The server has the message: the send is over whatever happens next.
+      // A later edit stays in the composer, but it is a new message now.
+      if (d.sendKey === key) d.sendKey = null;
+      // The note about the feed below belongs to this draft only if the send
+      // cleared it and nothing was changed since.
+      var cleared = unchanged();
+      if (cleared) {
+        d.text = ""; d.replyTo = null; d.version++;
+        d.error = d.gone ? goneText(d.gone) : "";
+        if (name === current) showDraft();
+      }
+      var after = d.version;
+      (name === current ? pollChat() : Promise.resolve()).then(function () {
+        if (s !== session) return;
+        if (name === current) toEnd();
+        return refreshChats();
+      }).catch(function () {
+        // Only the feed or the chat list could not be updated; the next poll brings them.
+        if (cleared && drafts.get(name) === d && d.version === after && !d.error) {
+          setError(name, "Sent. The feed could not be updated just now: it will catch up by itself.");
+        }
+      });
+    }, function () {
+      // A removed recipient keeps its own message on the error line.
+      if (s !== session || !unchanged() || d.gone) return;
+      setError(name, d.sendKey === key
+        ? "Not sent: the server is unreachable. Sending again will not create a duplicate."
+        : "Not sent: the server is unreachable.");
+    });
+  });
+  $("text").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); $("composer").requestSubmit(); }
+  });
+  // An edit makes a new message: the next send gets a new Idempotency-Key.
+  $("text").addEventListener("input", function () {
+    if (!current) return;
+    var d = draft(current);
+    d.text = $("text").value; edited(d);
+  });
+  $("kind").addEventListener("change", function () {
+    if (!current) return;
+    var d = draft(current);
+    d.kind = $("kind").value; edited(d);
+  });
+  $("to").addEventListener("change", function () {
+    if (current) setRecipient($("to").value);
+  });
+  $("new-chat").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var name = $("new-chat-name").value.trim().toLowerCase();
+    if (!/^[a-z0-9-]{1,64}$/.test(name)) { $("new-chat-name").setCustomValidity("1-64 characters: a-z, 0-9 and a hyphen"); $("new-chat-name").reportValidity(); return; }
+    $("new-chat-name").setCustomValidity("");
+    $("new-chat-name").value = "";
+    var s = session;
+    // The chat list is read again at the next poll if it cannot be read now.
+    openChat(name).then(function () { if (s === session) return refreshChats(); }).catch(function () {});
+  });
+  $("new-chat-name").addEventListener("input", function () { $("new-chat-name").setCustomValidity(""); });
+  $("delete-chat").addEventListener("click", function () {
+    if (!current) return;
+    var name = current;
+    var typed = window.prompt("Delete chat '" + name + "' with all its history and read positions? This cannot be undone.\nType the chat name to confirm:");
+    if (typed === null) return;
+    if (typed.trim() !== name) { window.alert("The name did not match, the chat was not deleted."); return; }
+    var g = gen, s = session;
+    api("/c/" + name, { method: "DELETE" }).then(function (r) {
+      if (s !== session) return;
+      if (!r.ok && r.status !== 404) return errorText(r).then(function (t) { window.alert("Not deleted: " + t); });
+      // It is closed only if it is still the open chat; the address forgets it.
+      if (g === gen) closeChat("The chat was deleted.");
+      // The chat is gone with its draft: one created again under the name starts empty.
+      drafts.delete(name);
+      unread.delete(name);
+      return refreshChats();
+    }).catch(function () {});
+  });
+
+  // ---- who read the open chat ----------------------------------------------------
+  // A line under the chat title with the read position of every participant
+  // (GET /c/{chat}/readers). It belongs to the open chat: an answer that comes
+  // after a switch, a sign-out or a newer request is dropped.
+  var readersSeq = 0;
+  function refreshReaders() {
+    if (!me || !current) return Promise.resolve();
+    var name = current, g = gen, s = session, seq = ++readersSeq;
+    return api("/c/" + name + "/readers").then(function (r) {
+      if (r.status === 404) return { readers: null };
+      return r.ok ? r.json() : null;
+    }).then(function (data) {
+      if (!data || g !== gen || s !== session || seq !== readersSeq) return;
+      showReaders(data.readers);
+    }, function () {});
+  }
+  function showReaders(list) {
+    var box = $("readers");
+    box.hidden = !list || !list.length;
+    if (box.hidden) { box.replaceChildren(); followFeed(); return; }
+    // A participant's name has no colon, so the key of the label is no name.
+    var items = [{ key: ":label", sig: "", make: function () { return el("span", null, "Read:"); } }];
+    list.forEach(function (r) {
+      var text = r.name + (r.removed ? " (removed)" : "") + ": ";
+      var title;
+      if (r.state === "not_read") {
+        text += "not read";
+        title = "has not read this chat";
+      } else if (r.state === "read") {
+        text += "#" + r.acked_id + " \u2713";
+        title = "up to date";
+      } else {
+        text += (r.acked_id ? "#" + r.acked_id + ", " : "") + r.unread + " unread";
+        title = r.unread + " unread";
+      }
+      items.push({ key: r.name, sig: JSON.stringify([r.state, text]), make: function () {
+        var item = el("span", "reader " + r.state, text);
+        item.title = title;
+        return item;
+      } });
+    });
+    syncList(box, items);
+    followFeed();
+  }
+
+  // ---- unanswered requests -------------------------------------------------------
+  // A view in place of the conversation with GET /requests, newest first. While
+  // it is shown, the poll reads it again with as many pages as were shown, so
+  // a request answered meanwhile leaves the list. An answer is dropped after a
+  // sign-out or when a newer read was started.
+  // With "To me" pressed the server lists only the requests addressed to the
+  // signed-in participant, so the pages stay right. The server looks at a
+  // bounded number of requests a call, so a page can be short, or empty, with
+  // more after it: next_before says where the next one begins.
+  var requestsSeq = 0, requestPages = 1, requestsToMe = false;
+  function onlyToMe(on) {
+    requestsToMe = on;
+    $("requests-to-me").setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  function clearRequests() {
+    requestsSeq++; requestPages = 1;
+    $("requests-list").replaceChildren();
+    $("requests-note").textContent = "";
+  }
+  function refreshRequests() {
+    if (!me || document.body.dataset.pane !== "requests") return Promise.resolve();
+    var s = session, seq = ++requestsSeq, left = requestPages, items = [], more = false;
+    var to = requestsToMe ? "to=" + encodeURIComponent(me) : "";
+    var fresh = function () { return s === session && seq === requestsSeq; };
+    var page = function (before) {
+      var query = [to, before ? "before=" + before : ""].filter(Boolean).join("&");
+      return api("/requests" + (query ? "?" + query : "")).then(function (r) {
+        if (!r.ok) return errorText(r).then(function (t) { throw new Error(t); });
+        return r.json();
+      }).then(function (p) {
+        if (!fresh()) return false;
+        items = items.concat(p.requests);
+        more = p.has_more;
+        if (more && --left > 0) return page(p.next_before);
+        return true;
+      });
+    };
+    return page(null).then(function (done) {
+      if (done && fresh()) showRequests(items, more);
+    }, function (e) {
+      if (fresh()) $("requests-note").textContent = "Could not load the requests: " + e.message;
+    });
+  }
+  function showRequests(items, more) {
+    $("requests-note").textContent = "";
+    var none = more ? "No unanswered requests found yet: older ones were not looked at."
+      : requestsToMe ? "No unanswered requests addressed to you." : "No unanswered requests.";
+    // The ID of a request is a number, so the keys of the other two are no IDs.
+    var rows = items.map(function (q) {
+      return { key: "" + q.id, sig: JSON.stringify(q), make: function () { return requestNode(q); } };
+    });
+    if (!items.length) rows.push({ key: ":none", sig: none, make: function () { return el("div", "empty", none); } });
+    if (more) rows.push({ key: ":older", sig: "", make: olderRequests });
+    syncList($("requests-list"), rows);
+    // The answer to "Show older" is here, or a poll has read the list again.
+    if ($("requests-older")) $("requests-older").removeAttribute("aria-disabled");
+  }
+  // "Show older" under the requests. While its page is on the way it is
+  // marked as disabled and does nothing, but is not disabled: a disabled
+  // button would lose the keyboard focus.
+  function olderRequests() {
+    var b = el("button", null, "Show older");
+    b.type = "button"; b.id = "requests-older";
+    b.addEventListener("click", function () {
+      if (b.getAttribute("aria-disabled") === "true") return;
+      b.setAttribute("aria-disabled", "true");
+      requestPages++;
+      refreshRequests();
+    });
+    return b;
+  }
+  function requestNode(q) {
+    var b = el("button", "request-item");
+    b.type = "button";
+    b.dataset.id = q.id;
+    var top = el("div", "top");
+    top.appendChild(el("span", "chat", q.chat));
+    top.appendChild(el("span", "id", "#" + q.id));
+    top.appendChild(el("span", "people", q.from + " \u2192 " + (q.to || "everyone")));
+    top.appendChild(el("span", "time", localTime(q.ts)));
+    markToMe(q, b, top);
+    b.appendChild(top);
+    b.appendChild(el("div", "preview", q.preview + (q.truncated ? "\u2026" : "")));
+    if (q.to) {
+      var seen = el("div", "seen" + (q.read_by_addressee ? " yes" : ""),
+        q.read_by_addressee ? "read by addressee" : "not read yet");
+      seen.title = q.read_by_addressee
+        ? "The addressee's acknowledged position in the chat has reached this request."
+        : "The addressee's acknowledged position in the chat is still before this request.";
+      b.appendChild(seen);
+    }
+    b.addEventListener("click", function () { openRequest(q.chat, q.id); });
+    return b;
+  }
+  // Opens the chat of a request or a search result and shows the message once
+  // the chat has loaded (see revealJump).
+  function openRequest(name, id) {
+    openChat(name);
+    jump = { gen: gen, id: id };
+  }
+  // Shows the message waiting in `jump` once the first page of generation g
+  // is in the feed. A message older than the feed is read directly: the page
+  // of the history that ends at it (before=ID+1), then pages forward from it
+  // (after=ID) until they meet the first message shown, however far back it
+  // is and however large the messages between. The pages are put into the
+  // feed only once they meet it, so the feed stays one unbroken stretch of the
+  // chat that ends at its newest message, and "Show earlier", the poll and the
+  // draft checks go on as before. A page that fails or does not bring what it
+  // should ends the search at once: the error line says so, and "Show
+  // earlier" can be used by hand. A switch to another chat, the chat closed or
+  // deleted and a sign-out (a new generation) end it as well.
+  function revealJump(g) {
+    var j = jump;
+    if (!j || j.gen !== g || g !== gen) return;
+    jump = null;
+    if (nodes.has(j.id) || firstId === null || j.id > firstId) { jumpTo(j.id); return; }
+    var name = current, read = [], olderThere = false;
+    // Until the message is shown, or cannot be, the end of the chat is only on
+    // its way past: nothing of it is acknowledged (see ackOpen).
+    revealing = g;
+    var settled = function () {
+      if (revealing === g) revealing = null;
+      if (g === gen) ackOpen();
+    };
+    var failed = function () {
+      if (g === gen) setError(name, "Message #" + j.id + " could not be loaded just now: \"Show earlier\" tries again.");
+      settled();
+    };
+    var page = function (query) {
+      return api("/c/" + name + "?" + query).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      });
+    };
+    // Forward from the last message read until a page reaches the feed.
+    var forward = function () {
+      if (g !== gen) return;
+      var last = read[read.length - 1].id;
+      if (last >= firstId) return join();
+      return page("after=" + last).then(function (p) {
+        if (g !== gen) return;
+        if (!p.messages.length) return failed();
+        read = read.concat(p.messages);
+        return forward();
+      });
+    };
+    // Puts what was read before the first message shown and shows the target.
+    var join = function () {
+      var feed = $("feed"), anchor = nodes.get(firstId);
+      var older = read.filter(function (m) { return m.id < firstId && !nodes.has(m.id); });
+      older.forEach(function (m) {
+        var node = messageNode(m);
+        nodes.set(m.id, node);
+        feed.insertBefore(node, anchor);
+      });
+      if (older.length && older[0].id < firstId) {
+        firstId = older[0].id;
+        hasOlder = olderThere;
+      }
+      olderButton();
+      jumpTo(j.id);
+      settled();
+    };
+    page("before=" + (j.id + 1)).then(function (p) {
+      if (g !== gen) return;
+      // Nothing up to the message, or not the message itself: it was deleted
+      // with its chat (a chat of the same name has only newer messages)
+      var n = p.messages.length;
+      if (!n || p.messages[n - 1].id !== j.id) {
+        setError(name, "Message #" + j.id + " is not in this chat any more.");
+        settled();
+        return;
+      }
+      read = p.messages;
+      olderThere = p.has_more;
+      return forward();
+    }).catch(failed);
+  }
+  // Shows the view from its first page.
+  function startRequests() {
+    clearRequests();
+    $("requests-list").appendChild(el("div", "empty", "Loading..."));
+    showPane("requests");
+    refreshRequests();
+  }
+  $("requests-open").addEventListener("click", function () {
+    if (document.body.dataset.pane !== "requests") startRequests(); else refreshRequests();
+  });
+  $("requests-to-me").addEventListener("click", function () {
+    onlyToMe(!requestsToMe);
+    startRequests();
+  });
+  $("requests-mine").addEventListener("click", function () {
+    onlyToMe(true);
+    startRequests();
+  });
+  // How many unanswered requests are addressed to the signed-in participant,
+  // read at every poll: next to "Unanswered requests" and, for a narrow screen,
+  // on the Chats tab. When it cannot be read, the last count stays.
+  function refreshToMeCount() {
+    var s = session;
+    return api("/requests?to=" + encodeURIComponent(me) + "&limit=50").then(function (r) { return r.ok ? r.json() : null; }).then(function (p) {
+      if (p && s === session) showToMeCount(p.requests.length, p.has_more);
+    }).catch(function () {});
+  }
+  function showToMeCount(n, more) {
+    var text = n + (more ? "+" : "");
+    $("requests-mine").textContent = "To me: " + text;
+    $("requests-mine").hidden = !n;
+    $("tab-requests").textContent = " \u00b7 " + text;
+    $("tab-requests").title = text + " unanswered requests addressed to you";
+    $("tab-requests").hidden = !n;
+  }
+  $("requests-close").addEventListener("click", function () {
+    showPane("feed");
+    ackOpen();
+  });
+
+  // ---- management of participants ---------------------------------------------------
+  // A view in place of the conversation, for owners: GET /participants, a form
+  // for a new participant and, in the row of each managed one, its chats, a
+  // new token and its removal. The participants of the server's configuration
+  // are only shown. The poll reads the list again, but does not touch it
+  // while a row is being edited: an answer asked for before the row was opened
+  // is dropped, and what it had to say comes with the refresh that follows
+  // when the row is saved or cancelled.
+  //
+  // The answer with a new token goes straight into the panel on the page and
+  // is kept nowhere else: "Done" and a sign-out empty the panel.
+  var presence = new Map();    // participant → its entry of GET /agents
+  // The participant whose token #reveal shows, and the one #cleanup is about
+  // (null when the panel is hidden), so that a panel about a participant that
+  // was added again or removed since can be closed without touching the other.
+  var revealName = null, cleanupName = null;
+  var peopleSeq = 0, peopleShown = "", rowOpen = false, setupAddress = null;
+  function clearParticipants() {
+    peopleSeq++; peopleShown = ""; rowOpen = false; setupAddress = null;
+    presence = new Map();
+    hideToken();
+    hideCleanup();
+    $("participants-list").replaceChildren();
+    $("participants-note").textContent = "";
+    $("participant-form").reset();
+    $("participant-error").textContent = "";
+    $("participant-add").disabled = false;
+    roleChosen();
+  }
+  $("participants-open").addEventListener("click", function () {
+    showPane("participants");
+    refreshParticipants(false);
+  });
+  $("participants-close").addEventListener("click", function () {
+    showPane("feed");
+    ackOpen();
+  });
+  // force: show the list anew even if it is the one shown.
+  function refreshParticipants(force) {
+    if (!me || !isOwner || document.body.dataset.pane !== "participants" || (rowOpen && !force)) return Promise.resolve();
+    var s = session, seq = ++peopleSeq;
+    var fresh = function () { return s === session && seq === peopleSeq && (force || !rowOpen); };
+    return api("/participants").then(agentsOf).then(function (d) {
+      if (!fresh()) return;
+      $("participants-note").textContent = "";
+      setupAddress = { url: d.server_url, origin: d.server_url_origin };
+      var text = JSON.stringify(d.participants);
+      if (!force && text === peopleShown) return;
+      peopleShown = text; rowOpen = false;
+      // A row that did not change stays as it is, with the focus on its buttons.
+      syncList($("participants-list"), d.participants.map(function (p) {
+        return { key: p.name, sig: JSON.stringify(p), make: function () { return personNode(p); } };
+      }));
+      showPresence();
+    }).catch(function (e) {
+      if (fresh()) $("participants-note").textContent = "Could not load the participants: " + e.message;
+    });
+  }
+  // A change of the participants: the answer, or an error with the server's text.
+  function changeParticipants(method, query, body) {
+    var s = session;
+    // The server takes a change of the participants only as JSON, also one
+    // that has no body: no form of another site can send that.
+    return api("/participants" + query, {
+      method: method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(agentsOf).then(function (d) {
+      // Whoever asked has signed out: the answer, maybe with a token, is dropped.
+      if (s !== session) return new Promise(function () {});
+      refreshAgents().catch(function () {});
+      return d;
+    }, function (e) {
+      if (s !== session) return new Promise(function () {});
+      throw e;
+    });
+  }
+  function words(text) { return text.split(/[\s,]+/).filter(Boolean); }
+  // The same rules as on the server, to say what is wrong before asking it.
+  function goodName(name) { return /^[a-z0-9-]{1,64}(\/[a-z0-9-]{1,64})?$/.test(name); }
+  function chatsProblem(chats) {
+    if (!chats.length) return "Name at least one chat, or * for all chats.";
+    var bad = chats.filter(function (c) { return !/^(\*|[a-z0-9-]{1,64}\*?)$/.test(c); })[0];
+    return bad === undefined ? "" : "\"" + bad + "\" is not a chat name (a-z, 0-9, -), the beginning of one with * after it, or *.";
+  }
+  function peersProblem(peers) {
+    var bad = peers.filter(function (p) { return !goodName(p); })[0];
+    return bad === undefined ? "" : "\"" + bad + "\" is not a participant name.";
+  }
+  function button(text, cls, onclick) {
+    var b = el("button", cls, text);
+    b.type = "button";
+    b.addEventListener("click", onclick);
+    return b;
+  }
+  function allChats(p) { return p.owner || p.chats.indexOf("*") >= 0; }
+  function personNode(p) {
+    var box = el("article", "card person");
+    box.dataset.name = p.name;
+    var top = el("div", "top");
+    top.appendChild(el("span", "name", p.name));
+    top.appendChild(el("span", "tag" + (p.owner ? " owner" : ""), p.owner ? "owner" : "agent"));
+    top.appendChild(el("span", "tag source", p.source));
+    if (p.name === me) top.appendChild(el("span", "tag you", "you"));
+    box.appendChild(top);
+    box.appendChild(el("div", "chats", allChats(p) ? "all chats" : "chats: " + p.chats.join(", ")));
+    box.appendChild(el("div", "meta presence"));
+    if (p.source !== "managed") {
+      box.appendChild(el("div", "meta", "defined in wireroost.toml"));
+      return box;
+    }
+    var actions = el("div", "actions");
+    if (!p.owner) actions.appendChild(button("Edit chats", "edit", function () { editChats(box, p); }));
+    // The server refuses both for the one who asks.
+    if (p.name !== me) {
+      actions.appendChild(button("Rotate token", "rotate", function () { askRotate(box, p); }));
+      actions.appendChild(button("Remove", "danger remove", function () { askRemove(box, p); }));
+    }
+    if (actions.firstChild) box.appendChild(actions);
+    return box;
+  }
+  function showPresence() {
+    Array.prototype.forEach.call(document.querySelectorAll("#participants-list .person"), function (box) {
+      var a = presence.get(box.dataset.name);
+      box.querySelector(".presence").textContent = a ? (a.state || "no status") + " · last request: " + ago(a.last_seen) : "";
+    });
+  }
+  // Opens a form in a row, one at a time. run() makes the change and
+  // resolves when it is done; it may throw an Error with what is wrong.
+  function rowForm(box, parts, label, cls, run) {
+    closeRow();
+    rowOpen = true;
+    peopleSeq++;
+    var form = el("form", "inline"), error = el("span", "form-error"), go = el("button", cls, label);
+    form.noValidate = true;
+    error.setAttribute("role", "alert");
+    go.type = "submit";
+    parts.forEach(function (part) { form.appendChild(part); });
+    var row = el("div", "actions");
+    row.appendChild(go);
+    row.appendChild(button("Cancel", "cancel", function () { closeRow(); refreshParticipants(false); }));
+    row.appendChild(error);
+    form.appendChild(row);
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (go.disabled) return;
+      error.textContent = "";
+      go.disabled = true;
+      new Promise(function (resolve) { resolve(run()); }).then(function () {
+        // Another row may have been opened meanwhile: it stays.
+        if (form.isConnected) closeRow();
+        return refreshParticipants(!rowOpen);
+      }, function (e) {
+        go.disabled = false;
+        error.textContent = e.message;
+      });
+    });
+    box.querySelector(".actions").style.display = "none";
+    box.appendChild(form);
+    (form.querySelector("input") || go).focus();
+  }
+  function closeRow() {
+    rowOpen = false;
+    var form = document.querySelector("#participants-list form.inline");
+    if (!form) return;
+    form.parentNode.querySelector(".actions").style.display = "";
+    form.remove();
+  }
+  function field(label, value, placeholder) {
+    var l = el("label", null, label + " "), i = el("input");
+    i.value = value; i.placeholder = placeholder || "";
+    i.autocomplete = "off"; i.spellcheck = false; i.setAttribute("autocapitalize", "none");
+    l.appendChild(i);
+    return l;
+  }
+  function editChats(box, p) {
+    var chats = field("Allowed chats", p.chats.join(", "), "project, project-* (or * for all)");
+    rowForm(box, [chats], "Save", "primary confirm", function () {
+      var list = words(chats.querySelector("input").value), problem = chatsProblem(list);
+      if (problem) throw new Error(problem);
+      return changeParticipants("PATCH", "", { name: p.name, chats: list });
+    });
+  }
+  function askRotate(box, p) {
+    var text = el("p", "meta", "The current token stops working at once, and the machine of this participant has to be set up again.");
+    var peers = field("Peer agents for the new instructions (optional)", "");
+    rowForm(box, [text, peers], "Confirm new token", "primary confirm", function () {
+      var list = words(peers.querySelector("input").value), problem = peersProblem(list);
+      if (problem) throw new Error(problem);
+      return changeParticipants("POST", "/rotate", { name: p.name, peers: list }).then(showToken);
+    });
+  }
+  function askRemove(box, p) {
+    var text = el("p", "meta", "Remove " + p.name + "? Its token stops working at once. Its messages stay in the chats.");
+    rowForm(box, [text], "Confirm remove", "danger confirm", function () {
+      return changeParticipants("DELETE", "?name=" + encodeURIComponent(p.name)).then(showCleanup);
+    });
+  }
+  function roleChosen() {
+    var owner = $("participant-role").value === "owner", chats = $("participant-chats");
+    chats.disabled = owner;
+    chats.placeholder = owner ? "all chats (owner)" : "project, project-* (or * for all)";
+    if (owner) chats.value = "";
+  }
+  $("participant-role").addEventListener("change", roleChosen);
+  $("participant-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if ($("participant-add").disabled) return;
+    var name = $("participant-name").value.trim(), owner = $("participant-role").value === "owner";
+    var chats = owner ? ["*"] : words($("participant-chats").value), peers = words($("participant-peers").value);
+    var problem = !goodName(name) ? "The name: 1-64 characters a-z, 0-9 and -, or two such parts with / between them."
+      : chatsProblem(chats) || peersProblem(peers);
+    $("participant-error").textContent = problem;
+    if (problem) return;
+    $("participant-add").disabled = true;
+    changeParticipants("POST", "", { name: name, owner: owner, chats: chats, peers: peers }).then(function (d) {
+      $("participant-form").reset();
+      roleChosen();
+      showToken(d);
+    }, function (e) {
+      $("participant-error").textContent = e.message;
+    }).then(function () {
+      $("participant-add").disabled = false;
+      refreshParticipants(false);
+    });
+  });
+  function showToken(d) {
+    var panel = $("reveal");
+    // The participant was added again or got a new token: cleanup commands
+    // shown for its earlier removal would delete the profile of the new setup.
+    if (cleanupName === d.participant.name) hideCleanup();
+    revealName = d.participant.name;
+    panel.replaceChildren(
+      el("h3", null, "Set up " + d.participant.name),
+      el("p", "warning", "This token is shown only once and is not stored on the server. Copy what you need before closing.")
+    );
+    if (setupAddress) {
+      var known = setupAddress.origin === "config", unknown = setupAddress.origin === "placeholder";
+      panel.appendChild(el("p", "address", "The commands reach the server at " + setupAddress.url +
+        (known ? "." : unknown ? ": replace it with the address of the server, or set public_url in its configuration."
+          : ", the address known from this page. If the agent's machine needs another one, replace it, or set public_url in the server's configuration.")));
+    }
+    [["token", "Token", d.token],
+      ["setup-sh", "Linux / macOS setup command", d.setup_sh],
+      ["setup-ps1", "Windows PowerShell setup command", d.setup_ps1],
+      ["instructions", "Agent instructions (CLAUDE.md / AGENTS.md)", d.agent_instructions]
+    ].forEach(function (part) {
+      panel.appendChild(codeBlock(part[0], part[1], part[2]));
+    });
+    var end = el("div", "actions");
+    end.appendChild(button("Done / Hide token", "primary done", hideToken));
+    panel.appendChild(end);
+    panel.hidden = false;
+    $("participants-body").scrollTop = 0;
+  }
+  function hideToken() {
+    revealName = null;
+    $("reveal").hidden = true;
+    $("reveal").replaceChildren();
+  }
+  // A block of the panel: a label above a code box, with the Copy button
+  // over the top-right corner of the box.
+  function codeBlock(part, label, text) {
+    var block = el("div", "block"), top = el("div", "top"), box = el("div", "code-box"), pre = el("pre", null, text);
+    block.dataset.part = part;
+    pre.tabIndex = 0;
+    top.appendChild(el("span", "label", label));
+    box.appendChild(pre);
+    box.appendChild(button("Copy", "copy", function (ev) { copyText(pre, ev.currentTarget); }));
+    block.appendChild(top);
+    block.appendChild(box);
+    return block;
+  }
+  // Shown after a participant is removed: commands that take its profile
+  // off its machine. They hold no token. It is a panel of its own, so a token
+  // that is still on the page in #reveal stays there.
+  function showCleanup(d) {
+    var panel = $("cleanup"), name = d.removed;
+    if (typeof d.cleanup_sh !== "string" || typeof d.cleanup_ps1 !== "string") { hideCleanup(); return; }
+    // The token panel of this participant still offers setup commands with
+    // its token, which no longer works.
+    if (revealName === name) hideToken();
+    cleanupName = name;
+    panel.replaceChildren(
+      el("h3", null, "Removed " + name),
+      el("p", "address", name + " has been removed on the server and its token no longer works. Optionally run one of these commands on the agent's machine to remove its local profile (the shared wrapper is removed only if the command removed the profile and no other profiles remain; a profile kept elsewhere through WIREROOST_CURL_CONFIG is not found).")
+    );
+    panel.appendChild(codeBlock("cleanup-sh", "Linux / macOS cleanup command", d.cleanup_sh));
+    panel.appendChild(codeBlock("cleanup-ps1", "Windows PowerShell cleanup command", d.cleanup_ps1));
+    panel.appendChild(el("p", "note", "If you added WireRoost instructions to CLAUDE.md or AGENTS.md, remove that section too."));
+    var end = el("div", "actions");
+    end.appendChild(button("Done", "primary done", hideCleanup));
+    panel.appendChild(end);
+    panel.hidden = false;
+    $("participants-body").scrollTop = 0;
+  }
+  function hideCleanup() {
+    cleanupName = null;
+    $("cleanup").hidden = true;
+    $("cleanup").replaceChildren();
+  }
+  // The clipboard API needs HTTPS or localhost. Over plain HTTP the text is
+  // selected and copied the old way, or left selected to copy by hand.
+  function copyText(node, b) {
+    var say = function (text) {
+      b.textContent = text;
+      setTimeout(function () { b.textContent = "Copy"; }, 1500);
+    };
+    var byHand = function () {
+      // Hidden in the meantime.
+      if (!node.isConnected) return;
+      var range = document.createRange(), selection = window.getSelection(), done = false;
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try { done = document.execCommand("copy"); } catch (e) { done = false; }
+      if (done) selection.removeAllRanges();
+      say(done ? "Copied" : "Selected: press Ctrl+C");
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(node.textContent).then(function () { say("Copied"); }, byHand);
+    } else {
+      byHand();
+    }
+  }
+
+  // ---- search ------------------------------------------------------------------------
+  // A view in place of the conversation with the answers of GET /search,
+  // newest first: in all chats, or only in the open chat while the box in the
+  // view is ticked. A new search replaces the results; "Show older" adds the
+  // next page. An answer is dropped after a sign-out and when a newer search
+  // has been started. A search in the open chat belongs to that chat by name:
+  // opening another chat ends it (see endSearchOf), while the chat closed or
+  // deleted leaves it going, since its answers stay true (a chat that is gone
+  // has no results). The view shows what was found when it was asked: the
+  // poll does not read it again.
+  var searchSeq = 0, searchQuery = null;
+  function clearSearch() {
+    searchSeq++; searchQuery = null;
+    $("search-text").value = "";
+    $("search-in-chat").checked = false;
+    $("search-in-chat").disabled = true;
+    $("search-list").replaceChildren();
+    $("search-note").textContent = "";
+  }
+  // Ends a search limited to a chat other than `name`, which is being opened:
+  // its results go, and a late answer of it is dropped, so that the results
+  // of one chat are neither extended nor shown next to another chat.
+  function endSearchOf(name) {
+    var q = searchQuery;
+    if (!q || !q.chat || q.chat === name) return;
+    searchSeq++; searchQuery = null;
+    $("search-list").replaceChildren();
+    $("search-note").textContent = "";
+  }
+  function startSearch(text) {
+    if (!me || !text) return Promise.resolve();
+    var chat = $("search-in-chat").checked && current ? current : null;
+    var q = { text: text, chat: chat, seq: ++searchSeq, hits: [], next: null };
+    searchQuery = q;
+    showPane("search");
+    $("search-note").textContent = "";
+    $("search-list").replaceChildren(el("div", "empty", "Searching..."));
+    return searchPage(q, null);
+  }
+  function searchPage(q, before) {
+    var s = session;
+    var fresh = function () { return s === session && q.seq === searchSeq; };
+    var path = "/search?q=" + encodeURIComponent(q.text) + (q.chat ? "&chat=" + q.chat : "") +
+      (before ? "&before=" + before : "");
+    return api(path).then(function (r) {
+      if (!r.ok) return errorText(r).then(function (t) { throw new Error(t); });
+      return r.json();
+    }).then(function (p) {
+      if (!fresh()) return;
+      q.hits = q.hits.concat(p.results);
+      q.next = p.has_more ? p.next_before : null;
+      showResults(q, null);
+    }, function (e) {
+      if (fresh()) showResults(q, e.message);
+    });
+  }
+  // The results found so far. After an error the results stay, and so does
+  // "Show older" when it was there: it tries the same page again.
+  function showResults(q, error) {
+    var list = $("search-list");
+    list.replaceChildren();
+    var where = q.chat ? "in " + q.chat : "in all chats";
+    $("search-note").textContent = error ? "Could not search: " + error :
+      "\u201c" + q.text + "\u201d " + where + ": " + q.hits.length + " found" + (q.next ? " so far" : "") + ".";
+    if (!q.hits.length && !error) {
+      list.appendChild(el("div", "empty", q.next ? "Nothing found in the newest messages yet." : "No messages found."));
+    }
+    q.hits.forEach(function (h) { list.appendChild(resultNode(q, h)); });
+    if (q.next) {
+      var b = el("button", null, "Show older");
+      b.type = "button"; b.id = "search-older";
+      b.addEventListener("click", function () {
+        b.disabled = true;
+        searchPage(q, q.next);
+      });
+      list.appendChild(b);
+    }
+  }
+  function resultNode(q, h) {
+    var b = el("button", "search-item");
+    b.type = "button";
+    b.dataset.id = h.id;
+    var top = el("div", "top");
+    top.appendChild(el("span", "chat", h.chat));
+    top.appendChild(el("span", "id", "#" + h.id));
+    top.appendChild(el("span", "people", h.from + " \u2192 " + (h.to || "everyone")));
+    top.appendChild(el("span", "type", h.type));
+    top.appendChild(el("span", "time", localTime(h.ts)));
+    markToMe(h, b, top);
+    b.appendChild(top);
+    b.appendChild(snippetNode(h.snippet, q.text));
+    b.addEventListener("click", function () { openRequest(h.chat, h.id); });
+    return b;
+  }
+  // A text lowered character by character, as the server lowers it to
+  // compare, with the start and end in the original text of the character
+  // each piece of the lowered text comes from: a character whose lowered form
+  // has another length ("İ" lowers to "i" and a combining dot) moves the
+  // offsets of everything after it.
+  function folded(text) {
+    var out = { text: "", from: [], to: [] };
+    for (var i = 0; i < text.length;) {
+      var c = String.fromCodePoint(text.codePointAt(i)), low = c.toLowerCase();
+      for (var k = 0; k < low.length; k++) { out.from.push(i); out.to.push(i + c.length); }
+      out.text += low;
+      i += c.length;
+    }
+    return out;
+  }
+  // The snippet with the first match marked, from the start of the character
+  // where the match begins to the end of the one where it ends. Text nodes
+  // only: a snippet is never markup.
+  function snippetNode(text, needle) {
+    var box = el("div", "snippet");
+    var f = folded(text), n = folded(needle).text;
+    var at = n ? f.text.indexOf(n) : -1;
+    if (at < 0) { box.textContent = text; return box; }
+    var start = f.from[at], end = f.to[at + n.length - 1];
+    box.appendChild(document.createTextNode(text.slice(0, start)));
+    box.appendChild(el("mark", null, text.slice(start, end)));
+    box.appendChild(document.createTextNode(text.slice(end)));
+    return box;
+  }
+  $("search-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    startSearch($("search-text").value.trim());
+  });
+  // The box changes where the shown search looks: it is made again.
+  $("search-in-chat").addEventListener("change", function () {
+    if (searchQuery && document.body.dataset.pane === "search") startSearch(searchQuery.text);
+  });
+  $("search-close").addEventListener("click", function () {
+    showPane("feed");
+    ackOpen();
+  });
+
+  // ---- alerts -----------------------------------------------------------------------
+  // What comes for the signed-in participant from someone else while the page is
+  // open: a dot in the title of a hidden tab, and, if switched on here, a sound
+  // and a notification of the system.
+  //
+  // The scan looks through what is new in the chats, a page at a time. The poll
+  // starts it and does not wait for it: a slow answer delays nothing else.
+  //   floor     Everything up to this message ID has been dealt with. IDs grow over
+  //             all chats. The first chat list of a sign-in sets it, so what was
+  //             there before never alerts; it is null until then. Later it follows
+  //             a chat list once every chat in it has been read up to its last ID.
+  //             A message read is no reason to move it: another chat may have got
+  //             one with a lower ID in between.
+  //   progress  chat -> the ID up to which it has been read beyond the floor. A
+  //             message is looked at once, when this passes it.
+  //   newest    chat -> its last ID in the latest chat list.
+  //   queue     Chats to read on in, in turn, a page each.
+  //   failed    Chats that could not be read; the next poll moves them to `retry`.
+  //             They are read one at a time, so that they never take all places.
+  //   reading   chat -> what stops the request under way for it.
+  //   late      Those of `reading` no alert waits for: under way since an earlier
+  //             poll, or for a chat that failed before.
+  //   pages     How many more pages may be asked for before the next poll.
+  //   found, last   How many messages to alert about, and the newest of them.
+  // A sign-out drops the whole object; an answer that belongs to an earlier one
+  // is ignored.
+  var SCAN_PAGES = 40;         // of at most 50 messages or 64 KiB, for one poll
+  var SCAN_PARALLEL = 3;       // requests at a time; browsers allow 6 to a server
+  var SCAN_TIMEOUT = 10000;
+  var scan = newScan(), unseenAlert = false, notification = null;
+  function newScan() {
+    return { floor: null, progress: new Map(), newest: new Map(), queue: new Set(), failed: new Set(), retry: new Set(),
+      reading: new Map(), late: new Set(), retrying: false, pages: 0, found: 0, last: null };
+  }
+  function clearAlerts() {
+    var stops = scan.reading;
+    scan = newScan();
+    stops.forEach(function (stop) { stop(); });
+    asking = null;
+    unseenAlert = false;
+    closeNotification();
+    closeAlertsPanel();
+  }
+  function readUpTo(chat) { return Math.max(scan.floor, scan.progress.get(chat) || 0); }
+  function isBehind(chat) { return (scan.newest.get(chat) || 0) > readUpTo(chat); }
+  function setBaseline(chats) {
+    if (scan.floor === null) scan.floor = chats.reduce(function (n, c) { return Math.max(n, c.last_id); }, 0);
+  }
+  // The chat list of a poll. An idle page has nothing to look through and asks
+  // for nothing.
+  function scanAlerts(chats) {
+    if (!me || scan.floor === null) return;
+    scan.late = new Set(scan.reading.keys());
+    // What the last poll's scan found waits no longer, and before anything new is
+    // asked for: with news all the time some request is always under way.
+    alertAbout();
+    if (!chats) return;
+    scan.newest = new Map(chats.map(function (c) { return [c.chat, c.last_id]; }));
+    scan.failed.forEach(function (chat) { scan.retry.add(chat); });
+    scan.failed.clear();
+    scan.newest.forEach(function (id, chat) {
+      if (isBehind(chat) && !scan.reading.has(chat) && !scan.retry.has(chat)) scan.queue.add(chat);
+    });
+    scan.pages = SCAN_PAGES;
+    readOn();
+  }
+  // The next chat of `queue` or `retry` with something to read. One that has
+  // left the chat list is dropped.
+  function takeChat(chats) {
+    for (var chat of chats) {
+      chats.delete(chat);
+      if (isBehind(chat)) return chat;
+    }
+  }
+  function readOn() {
+    while (scan.pages > 0 && scan.reading.size < SCAN_PARALLEL) {
+      var again = scan.retrying ? undefined : takeChat(scan.retry);
+      var chat = again || takeChat(scan.queue);
+      if (!chat) break;
+      scan.pages--;
+      if (again) { scan.retrying = true; scan.late.add(chat); }
+      readNew(chat, !!again);
+    }
+    // One alert for all of it.
+    if (scan.reading.size === scan.late.size) alertAbout();
+    if (!scan.reading.size) raiseFloor();
+  }
+  function raiseFloor() {
+    var newest = scan.floor, behind = false;
+    scan.newest.forEach(function (id, chat) { newest = Math.max(newest, id); behind = behind || isBehind(chat); });
+    if (behind) return;
+    scan.floor = newest;
+    scan.progress.forEach(function (id, chat) { if (id <= newest) scan.progress.delete(chat); });
+  }
+  // One page of a chat. Whatever goes wrong, the progress stays where it was.
+  function readNew(chat, again) {
+    var mine = scan, listed = scan.newest.get(chat), stop, timer;
+    var abort = window.AbortController ? new AbortController() : null;
+    // The time runs until the whole page is here. What comes later is not looked at.
+    var stopped = new Promise(function (resolve, reject) {
+      stop = function () { reject(new Error("stopped")); if (abort) abort.abort(); };
+      timer = setTimeout(stop, SCAN_TIMEOUT);
+    });
+    var page = api("/c/" + chat + "?after=" + readUpTo(chat) + "&limit=50", abort ? { signal: abort.signal } : {}).then(function (r) {
+      // Deleted, or taken away from this participant, since the list was read.
+      if (r.status === 403 || r.status === 404) return { messages: [], has_more: false };
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+    scan.reading.set(chat, stop);
+    Promise.race([page, stopped]).then(function (p) {
+      if (mine !== scan) return false;
+      p.messages.forEach(function (m) {
+        if (!toMe(m)) return;
+        scan.found++;
+        if (!scan.last || m.id > scan.last.id) scan.last = { id: m.id, chat: chat, from: m.from };
+      });
+      var last = p.messages.length ? p.messages[p.messages.length - 1].id : 0;
+      // The last page covers the chat as it was in the list, whatever it holds now.
+      scan.progress.set(chat, Math.max(readUpTo(chat), last, p.has_more ? 0 : listed));
+      return true;
+    }).catch(function () { return false; }).then(function (ok) {
+      clearTimeout(timer);
+      if (mine !== scan) return;
+      scan.reading.delete(chat);
+      scan.late.delete(chat);
+      if (again) scan.retrying = false;
+      if (!ok) scan.failed.add(chat);
+      else if (isBehind(chat)) scan.queue.add(chat);
+      readOn();
+    });
+  }
+  // One alert for everything found since the last one, however many messages.
+  function alertAbout() {
+    var count = scan.found, newest = scan.last;
+    if (!count) return;
+    scan.found = 0; scan.last = null;
+    if (document.hidden) { unseenAlert = true; showUnreadTotal(); }
+    if (prefs.sound) chime();
+    if (desktopOn() && (document.hidden || !document.hasFocus())) notify(count, newest);
+  }
+
+  // The two switches are all the page keeps in the browser. Without storage
+  // (switched off, a private window) they last as long as the page.
+  function readPref(name) {
+    try { return window.localStorage.getItem("wireroost.alerts." + name) === "on"; } catch (e) { return false; }
+  }
+  function setPref(name, on) {
+    prefs[name] = on;
+    try { window.localStorage.setItem("wireroost.alerts." + name, on ? "on" : "off"); } catch (e) { /* see above */ }
+  }
+  var prefs = { sound: readPref("sound"), desktop: readPref("desktop") };
+
+  // The sound is made with Web Audio, which works over plain HTTP too but has to
+  // begin with a click or a key: the one that switches the sound on or, after
+  // a reload, the first one on the page. Until then there is no sound.
+  var audio = null;
+  function audioClass() { return window.AudioContext || window.webkitAudioContext; }
+  function unlockAudio() {
+    try {
+      if (!audio) audio = new (audioClass())();
+      var p = audio.resume && audio.resume();
+      if (p && p.catch) p.catch(function () {});
+      return true;
+    } catch (e) { return false; }
+  }
+  ["click", "keydown"].forEach(function (type) {
+    document.addEventListener(type, function () {
+      if (prefs.sound && audioClass() && (!audio || audio.state !== "running")) unlockAudio();
+    }, true);
+  });
+  function tone(frequency, at, length) {
+    var o = audio.createOscillator(), g = audio.createGain();
+    o.type = "sine";
+    o.frequency.value = frequency;
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(0.15, at + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + length);
+    o.connect(g);
+    g.connect(audio.destination);
+    o.onended = function () { o.disconnect(); g.disconnect(); };
+    o.start(at);
+    o.stop(at + length);
+  }
+  function chime() {
+    var play = function () {
+      try {
+        var now = audio.currentTime;
+        tone(880, now, 0.12);
+        tone(1175, now + 0.13, 0.18);
+      } catch (e) { /* no sound */ }
+    };
+    if (!audio) return;
+    if (audio.state !== "suspended" && audio.state !== "interrupted") { play(); return; }
+    // A browser may hold the answer back until the next click: too late to ring then.
+    var asked = Date.now();
+    try {
+      Promise.resolve(audio.resume()).then(function () {
+        if (audio.state === "running" && Date.now() - asked < 1000) play();
+      }, function () {});
+    } catch (e) { /* no sound */ }
+  }
+
+  // Some browsers, mostly on phones, have the class and the permission and refuse
+  // to make a notification. That is a TypeError and stays so while the page is
+  // open: "unsupported". After any other error the next alert tries again: "failed".
+  var notifyTrouble = "";
+  function canNotify() { return !!window.isSecureContext && "Notification" in window; }
+  function desktopOn() {
+    return prefs.desktop && canNotify() && notifyTrouble !== "unsupported" && Notification.permission === "granted";
+  }
+  function closeNotification() {
+    if (notification) try { notification.close(); } catch (e) { /* gone already */ }
+    notification = null;
+  }
+  // No text of a message: a notification may be shown on a lock screen.
+  function notify(count, newest) {
+    var body = count === 1 ? newest.from + " \u2192 you in " + newest.chat : count + " new messages addressed to you";
+    var s = session, before = notifyTrouble;
+    try {
+      // The tag: a new one takes the place of the one before.
+      var n = new Notification("WireRoost", { body: body, tag: "wireroost-to-me" });
+      n.onclick = function () {
+        window.focus();
+        if (s === session) openRequest(newest.chat, newest.id);
+        n.close();
+      };
+      notification = n;
+      notifyTrouble = "";
+    } catch (e) { notifyTrouble = e && e.name === "TypeError" ? "unsupported" : "failed"; }
+    if (notifyTrouble !== before) showAlertSwitches();
+  }
+
+  // The request for the permission that is waiting for its answer. Any later
+  // choice and a sign-out put another value here, and the answer changes nothing.
+  var asking = null;
+  function showAlertSwitches(why) {
+    var sound = $("alert-sound"), desktop = $("alert-desktop");
+    sound.disabled = !audioClass();
+    sound.checked = prefs.sound && !sound.disabled;
+    $("alert-sound-hint").textContent = sound.disabled ? "Not supported by this browser." : "";
+    var unsupported = notifyTrouble === "unsupported", denied = canNotify() && Notification.permission === "denied";
+    desktop.disabled = !canNotify() || unsupported || denied;
+    desktop.checked = !desktop.disabled && (desktopOn() || !!asking);
+    $("alert-desktop-hint").textContent = !canNotify() ? "Requires HTTPS (or localhost). Sound and the tab title work over plain HTTP."
+      : unsupported ? "Desktop notifications are not supported in this browser. Sound and tab title alerts are still available."
+      : denied ? "Blocked in the browser settings."
+      : why || (asking ? "Waiting for the permission of the browser."
+        : notifyTrouble && desktopOn() ? "The last desktop notification could not be shown." : "");
+  }
+  $("alert-sound").addEventListener("change", function () {
+    var on = $("alert-sound").checked;
+    if (on && !unlockAudio()) {
+      showAlertSwitches();
+      $("alert-sound-hint").textContent = "The browser did not let the page play a sound.";
+      return;
+    }
+    setPref("sound", on);
+    // So that it is known how it sounds, and that it does.
+    if (on) chime();
+  });
+  $("alert-desktop").addEventListener("change", function () {
+    asking = null;
+    if (!$("alert-desktop").checked) { setPref("desktop", false); showAlertSwitches(); return; }
+    var mine = asking = {};
+    var answer = function (permission) {
+      if (mine !== asking) return;
+      asking = null;
+      if (permission === "granted") setPref("desktop", true);
+      showAlertSwitches(permission === "granted" ? "" : "The browser was not given the permission.");
+    };
+    // Older browsers call back instead of returning a promise.
+    try {
+      var p = Notification.requestPermission(answer);
+      if (p && p.then) p.then(answer, function () { answer("default"); });
+    } catch (e) { answer("default"); }
+    if (mine === asking) showAlertSwitches();
+  });
+  function closeAlertsPanel() {
+    $("alerts-panel").hidden = true;
+    $("alerts-open").setAttribute("aria-expanded", "false");
+  }
+  $("alerts-open").addEventListener("click", function () {
+    if (!$("alerts-panel").hidden) { closeAlertsPanel(); return; }
+    showAlertSwitches();
+    $("alerts-panel").hidden = false;
+    $("alerts-open").setAttribute("aria-expanded", "true");
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Escape" || $("alerts-panel").hidden) return;
+    closeAlertsPanel();
+    $("alerts-open").focus();
+  });
+  document.addEventListener("click", function (ev) {
+    if (!$("alerts-panel").contains(ev.target) && !$("alerts-open").contains(ev.target)) closeAlertsPanel();
+  });
+
+  // ---- polling --------------------------------------------------------------------
+  // The chat list with the unread counts of GET /inbox. When the inbox cannot
+  // be read, the counts it gave last stay. Gives the chats, or nothing when
+  // they could not be read.
+  function refreshChats() {
+    if (!me) return Promise.resolve();
+    var s = session;
+    var inbox = api("/inbox").then(function (r) { return r.ok ? r.json() : null; }, function () { return null; });
+    return Promise.all([api("/chats").then(function (r) { return r.ok ? r.json() : null; }), inbox]).then(function (both) {
+      if (s !== session) return;
+      if (both[1]) {
+        unread = new Map();
+        both[1].inbox.forEach(function (u) { unread.set(u.chat, u); });
+      }
+      if (!both[0]) { renderUnread(); return; }
+      setBaseline(both[0].chats);
+      renderChats(both[0]);
+      return both[0].chats;
+    });
+  }
+  function refreshAgents() {
+    if (!me) return Promise.resolve();
+    var s = session;
+    return api("/agents").then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+      if (!d || s !== session) return;
+      // The cookie belongs to the whole browser: another owner has signed in
+      // in another tab, and from then on this tab would act under that name.
+      if (d.you !== me) { logout(""); resume(); return; }
+      renderAgents(d);
+    });
+  }
+  // One poll. Every part of it ends, with an answer or without one (see ask),
+  // and the next poll follows whatever became of this one. A poll in which
+  // the server answered nothing and at least one request got no answer shows
+  // the line "No connection to the server"; the next one with an answer takes
+  // it away.
+  function tick() {
+    if (!me || busy) return;
+    busy = true;
+    var s = session, got = reached, lost = missed;
+    var parts = [refreshChats().then(scanAlerts), refreshToMeCount(), refreshAgents(), pollChat(), refreshReaders(), refreshRequests(), refreshParticipants(false)];
+    Promise.all(parts.map(function (part) { return part.catch(function () {}); })).then(function () {
+      busy = false;
+      if (s === session) showConnection(reached > got || missed === lost);
+      // The inbox may know of unread messages before the open chat's page.
+      ackOpen();
+      if (me) timer = setTimeout(tick, POLL_MS);
+    });
+  }
+  // A hidden tab acknowledges nothing: what arrives meanwhile stays unread.
+  // Once the tab is seen again, the open chat is taken as read.
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden || !me) return;
+    unseenAlert = false;
+    showUnreadTotal();
+    ackOpen();
+    refreshChats().catch(function () {});
+  });
+
+  document.querySelector("header h1").before(birds());
+  resetFeed("The chat list is on the left. The first message creates a chat.");
+  // The script runs: the form can be used. Without it "Sign in" stays
+  // disabled, so that the browser never sends the token as a form.
+  $("needs-script").hidden = true;
+  $("login-submit").disabled = false;
+  resume();
+})();
+</script>
+</body>
+</html>

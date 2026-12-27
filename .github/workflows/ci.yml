@@ -1,0 +1,121 @@
+# CI for WireRoost: formatting, clippy, unit tests, acceptance scenarios with PowerShell 7,
+# the page test, and the confidentiality guard.
+#
+# Template kept outside .github/workflows/ in the private development repository, where
+# GitHub Actions does not run it; the export to the public repository places it in
+# .github/workflows/.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.89.0
+
+jobs:
+  confidentiality:
+    name: Confidentiality guard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: No internal documents
+        run: |
+          set -euo pipefail
+          fail=0
+          # The directory of the internal documents, assembled so that this file does not name it.
+          internal_dir="docs/""internal"
+          if [ -e "$internal_dir" ]; then
+            echo "::error::$internal_dir/ exists in the public tree"
+            fail=1
+          fi
+          # The marker of the internal documents, assembled so that this file does not contain it.
+          marker="wireroost:""internal"
+          if git grep -I -l -F "$marker" -- . ; then
+            echo "::error::a file contains the internal marker"
+            fail=1
+          fi
+          exit $fail
+
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  acceptance:
+    name: Acceptance scenarios (with PowerShell 7)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: PowerShell 7
+        shell: pwsh
+        run: $PSVersionTable.PSVersion.ToString()
+      - run: python3 tests/acceptance.py target/release/wireroost
+
+  page:
+    name: Page test (jsdom)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --release --locked
+      - run: npm install --no-save jsdom
+      - name: Start a server and run the page test
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          bin=target/release/wireroost
+          printf 'listen = "127.0.0.1:18080"\ndb_path = "%s/wireroost.db"\n' "$work" > "$work/wireroost.toml"
+          owner="$("$bin" token alice --owner | grep -oE '[0-9a-f]{64}' | tail -n1)"
+          agent="$("$bin" token win/builder | grep -oE '[0-9a-f]{64}' | tail -n1)"
+          hash() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+          cat >> "$work/wireroost.toml" <<CFG
+
+          [[participants]]
+          name = "alice"
+          token_sha256 = "$(hash "$owner")"
+          owner = true
+
+          [[participants]]
+          name = "win/builder"
+          token_sha256 = "$(hash "$agent")"
+          CFG
+          "$bin" serve --config "$work/wireroost.toml" > "$work/server.log" 2>&1 &
+          server=$!
+          trap 'kill $server || true' EXIT
+          for _ in $(seq 50); do
+            curl -fsS -o /dev/null http://127.0.0.1:18080/ && break
+            sleep 0.2
+          done
+          node tests/page-test.js "$PWD/node_modules/jsdom" http://127.0.0.1:18080 "$owner" "$agent"
+
+  container:
+    name: Container bootstrap and restart
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/container-smoke.sh --build

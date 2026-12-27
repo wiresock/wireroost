@@ -1,0 +1,27 @@
+# Optional: HTTPS through the Caddy reverse proxy with a local certificate authority.
+# This is a template based on the original design. With Caddy 2.6.2 it was checked that the file parses
+# and that proxying over plain HTTP with this transport setting works without 502 errors.
+# Issuing the certificate (tls internal) and agents working over HTTPS were not checked.
+#
+# 1. In wireroost.toml set listen = "127.0.0.1:8080" and public_url = "https://roost.local",
+#    the address the agents use: `wireroost add` and GET /help give it to them.
+# 2. Start Caddy with this file. It issues a certificate for roost.local
+#    with its local certificate authority.
+# 3. Install the Caddy root certificate on the agents' machines or name it in the curl
+#    profile with the line:  cacert = "/path/to/root.crt"
+# 4. Check that the proxy does not cut requests shorter than 120 seconds: that is how long
+#    GET /c/{chat}/new?wait=120 and GET /inbox?wait=120 can wait.
+
+roost.local {
+	tls internal
+	reverse_proxy 127.0.0.1:8080 {
+		transport http {
+			# WireRoost closes a connection after read_timeout_secs of idle time
+			# (10 seconds by default). Caddy keeps idle connections to the
+			# server for two minutes and now and then sends a request into one
+			# that is already closed: the client gets a 502. The value here must
+			# be lower than read_timeout_secs.
+			keepalive 5s
+		}
+	}
+}

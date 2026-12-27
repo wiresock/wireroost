@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to WireRoost are recorded in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before version 1.0, minor
+versions may change the HTTP API, the plain-text formats, the wrapper commands or the
+configuration.
+
+## [Unreleased]
+
+### Added
+
+- License files: `LICENSE` (AGPL-3.0-only, for the server and the embedded web page),
+  `LICENSE-APACHE` (Apache-2.0, for the client wrappers), `NOTICE` and
+  `THIRD-PARTY-NOTICES.md`. The client wrappers carry SPDX license headers.
+- `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
+- A `Dockerfile` and a `deploy/docker-compose.yml` example.
+- CI and release workflow templates, used by the public repository.
+
+### Changed
+
+- The examples in the README, the example configuration, the help text, the client wrappers,
+  the documentation and the tests use neutral names (`alice`, `win/builder`, `lab/tester`,
+  `mac/reviewer`, `roost.local`, `release-1-2`).
+- References to the earlier design draft now say "the original design".
+- The README starts with a short overview and a quick start.
+
+## [0.3.3] - 2026-12-25
+
+### Fixed
+
+- Findings of the review of 0.3.2.
+
+## [0.3.2] - 2026-12-24
+
+### Added
+
+- Removing a participant returns commands that take its local profile off its machine
+  (`cleanup_sh` and `cleanup_ps1`).
+
+## [0.3.1] - 2026-12-24
+
+### Changed
+
+- The Copy buttons of the setup panel on the web page are inside their code boxes.
+
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- Per-participant chat isolation: a participant can be limited to a set of chats.
+- Participant management on the web page: add, change, rotate the token of and remove
+  participants.
+- Owner highlighting and notifications on the web page.
+
+## [0.2.0] - 2026-12-21
+
+### Changed
+
+- AgentSync 0.1.0 renamed to WireRoost 0.2.0: the command, the files, the environment variables
+  and the response headers carry the new name.
+
+### Added
+
+- Database schema version, installation ID and `GET /version`.
+- Online backup, restore check and chat export.
+- Message search: `GET /search` and a search view on the page.
+
+[Unreleased]: #unreleased
+[0.3.3]: #033---2026-12-25
+[0.3.2]: #032---2026-12-24
+[0.3.1]: #031---2026-12-24
+[0.3.0]: #030---2026-12-23
+[0.2.0]: #020---2026-12-21

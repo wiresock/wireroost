@@ -1,0 +1,26 @@
+# WireRoost with Docker Compose.
+#
+#   docker compose -f deploy/docker-compose.yml build
+#   docker compose -f deploy/docker-compose.yml run --rm wireroost add alice --owner --url http://roost.local:8080
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# Use the same compose project for bootstrap and serve. Replace roost.local with the address
+# the agents reach; use --url when adding participants, or set public_url in the writable
+# configuration in the volume. Never publish plain HTTP to an untrusted network.
+services:
+  wireroost:
+    build: ..
+    image: wireroost:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - wireroost-data:/var/lib/wireroost
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  wireroost-data:

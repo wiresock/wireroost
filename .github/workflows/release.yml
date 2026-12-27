@@ -1,0 +1,200 @@
+# Release builds for WireRoost: static Linux binaries for x86-64 and ARM64 with SHA-256
+# checksums, a multi-architecture container image on GHCR, and a GitHub Release.
+#
+# Template kept outside .github/workflows/ in the private development repository, where
+# GitHub Actions does not run it; the export to the public repository places it in
+# .github/workflows/.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the crate version
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          test "${GITHUB_REF_NAME}" = "v${version}" || {
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          }
+
+  binaries:
+    needs: preflight
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            archive: wireroost-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            archive: wireroost-linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: The binary is static and runs
+        run: |
+          bin="target/${{ matrix.target }}/release/wireroost"
+          file "$bin"
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "::error::the binary is dynamically linked"
+            exit 1
+          fi
+          "$bin" version
+      - name: Package
+        run: |
+          set -euo pipefail
+          out="${{ matrix.archive }}-${GITHUB_REF_NAME}"
+          mkdir -p "dist/$out"
+          cp "target/${{ matrix.target }}/release/wireroost" "dist/$out/"
+          cp LICENSE LICENSE-APACHE NOTICE THIRD-PARTY-NOTICES.md README.md CHANGELOG.md "dist/$out/"
+          cp wireroost.example.toml "dist/$out/"
+          tar -C dist -czf "dist/$out.tar.gz" "$out"
+          (cd dist && sha256sum "$out.tar.gz" > "$out.tar.gz.sha256")
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  validate:
+    name: Verify both binary archives
+    needs: binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          for arch in x86_64 aarch64; do
+            archive="wireroost-linux-${arch}-${GITHUB_REF_NAME}.tar.gz"
+            test -s "$archive"
+            test -s "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+          done
+
+  image:
+    needs: validate
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    name: Container image (amd64 and arm64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and smoke-test each architecture before publishing
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            docker buildx build --platform "$platform" --load -t wireroost:local .
+            DOCKER_DEFAULT_PLATFORM="$platform" bash tests/container-smoke.sh
+          done
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        id: publish
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    name: GitHub Release
+    needs: [validate, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          ls -l
+          sha256sum -c ./*.sha256
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "WireRoost ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --verify-tag
+
+  minor-alias:
+    name: Advance container minor alias after release
+    needs: [image, release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the exact published digest
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          minor="${version%.*}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx imagetools create --tag "$image:$minor" "$image@$DIGEST"

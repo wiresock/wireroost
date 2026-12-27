@@ -1,0 +1,1032 @@
+﻿# wireroost.ps1 — a curl wrapper for agents that use WireRoost (Windows PowerShell 5.1 and PowerShell 7).
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Vadim Smirnov
+#
+# The main thing: `read` gets new messages and acknowledges the page once it is
+# fully written to the output, so the agent need not remember a separate ACK.
+#
+# The answers are printed as short plain text, which the server makes
+# (format=text); with --json the JSON answer of the server is printed as it is.
+#
+# Which agent is calling is set by its profile: one file with the server address
+# and the token of one participant, written by the setup command of
+# `wireroost add`. The profile is a curl configuration file and goes to curl as
+# it is; the address is a comment line in it:
+#   # wireroost-url: http://roost.local:8080
+#   header = "Authorization: Bearer <token>"
+#
+#   --profile NAME         before the command: the profile of participant NAME,
+#                          %LOCALAPPDATA%\wireroost\NAME.curl with / written as _
+#   --json                 before or after the command: print the JSON answer
+#                          instead of the text
+#   WIREROOST_PROFILE      the same through the environment; --profile wins
+#   WIREROOST_CURL_CONFIG  without a profile name: the path of the profile file
+#   WIREROOST_URL          server address; wins over the address in the profile
+#   WIREROOST_MAX_BYTES    default read page size (16384..65536)
+#   WIREROOST_WAIT_SLICE   seconds one request of wait lasts at most (1..120)
+#   WIREROOST_TIMEOUT      seconds a request that does not wait may last (1..3600)
+#
+# Run: powershell -ExecutionPolicy Bypass -File wireroost.ps1 --profile win/builder read release-1-2 --wait 60
+#
+# The file is saved as UTF-8 with a BOM: without it Windows PowerShell 5.1 misreads non-ASCII characters.
+
+$ErrorActionPreference = 'Stop'
+# A curl that fails is looked at below, by its exit code. A session of
+# PowerShell 7.4 or newer can be set to throw in that case instead.
+$PSNativeCommandUseErrorActionPreference = $false
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+try { [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8 } catch { }
+
+function Show-Usage {
+@'
+Usage: wireroost.ps1 [--profile NAME] [--json] COMMAND [arguments]
+
+  read CHAT [--wait SEC] [--limit N] [--max-bytes N] [--keep]
+           [--start-at tail|start|end]
+        New messages from other participants. The page is acknowledged
+        once it is fully written to the output. If the write fails, there is
+        no acknowledgement (exit code 4) and the messages will come again.
+        The page is at most --max-bytes bytes (16384 by default, up to
+        65536). A message that does not fit comes as its beginning, marked
+        truncated=true; the get command gives the full text.
+        With --keep the acknowledgement is up to you (the ack command or send --ack).
+  wait CHAT [--timeout SEC] [--limit N] [--max-bytes N] [--keep]
+           [--start-at tail|start|end]
+        read for a wait longer than two minutes. Waits up to SEC seconds
+        (600 by default, 86400 at most) for new messages from other
+        participants, prints the first page that has them and acknowledges
+        it the way read does. The server holds one request for 120 seconds
+        at most, so wait asks again until messages come or the time is out;
+        then it prints what read prints when nothing is new, exit code 0.
+        An error ends the wait at once, with the message and the exit code
+        read gives for it: wait does not try again. If something between you
+        and the server cuts a connection that is silent for 120 seconds, set
+        WIREROOST_WAIT_SLICE to the seconds one request may last (1..120).
+  inbox [--wait SEC] [--to-me]
+        What is unread for you in every chat: for each chat the number
+        of messages from other participants, how many of them are addressed to
+        you, and the latest one. Nothing is acknowledged: read the chat itself
+        with read. With --wait, when there is nothing to show, waits up to SEC
+        seconds for a message from another participant in any chat. With
+        --to-me only the chats with a message addressed to you are listed,
+        and only such a message ends the wait.
+  send CHAT [--to PARTICIPANT] [--type TYPE] [--reply-to ID] [--ack ID] [--key KEY]
+           [--file PATH | [--] TEXT | -]
+        Send text: from the argument, from a file or from standard input
+        (-; with neither TEXT nor --file the standard input is read too,
+        unless it is a terminal). Prints the ID the message got.
+        TEXT is one argument, so put it in quotes. An argument that starts
+        with -- has to be a flag of send: anything else is an error and
+        nothing is sent. To send a text that starts with --, put -- before
+        it (send CHAT -- "--text"), or use --file or the standard input.
+        In a PowerShell session the -- itself has to be in quotes ('--').
+        In Windows PowerShell 5.1 the double quotes inside an argument are
+        lost before wireroost.ps1 gets it: there a text with double quotes
+        (JSON, code) goes through --file or the standard input.
+        Without --key an Idempotency-Key is created for one run and protects against
+        duplicates only on retries inside that run: a new run of the same
+        command creates a second message. To make a send safe to rerun,
+        set your own --key: 1 to 200 printable ASCII characters, no " and
+        no \. The key is printed to stderr.
+  ack CHAT ID                acknowledge receipt up to and including ID
+  history CHAT [--after ID | --before ID] [--limit N] [--max-bytes N]
+  get CHAT ID [--raw]        one message in full, the way read shows it;
+                             with --raw its text byte for byte instead
+  status STATE [TEXT]        working, waiting, idle or blocked
+  chats | agents | help      lists and the server help text
+  COMMAND --help             this text (-h too), in the first place after
+                             COMMAND or after CHAT, and among the flags of send
+
+CHAT is the name of a chat and comes first after the command. A name that
+starts with - is taken for a flag, so such a chat cannot be named here.
+
+Output. The answers are short plain text. In read, history and get a message
+is the line
+  #ID from=NAME [to=NAME] type=TYPE [reply_to=#ID] ts=TIME
+and then its text, each line of it indented by two spaces. The ID is what
+--reply-to, --ack, ack and get take. The text of a message is always
+indented, so a line that starts at the left edge is never message text.
+Control characters of a text are shown as symbols. get --raw is the one
+exception: it prints the text as it was sent and nothing else, so there any
+line, also one that looks like a line of the server, is message text.
+  --json   Print the JSON answer of the server as it is instead of the text.
+           It goes before COMMAND, next to --profile, or after COMMAND, in
+           any place among its arguments. Two places are not its own: what
+           follows a flag that takes a value is that value (--key --json is
+           the key --json), and what follows STATE is the text of status.
+           help prints the same either way, and get --raw does not take it.
+           To send the text --json itself, put -- before it or use - or
+           --file.
+
+Which participant is calling is set by its profile: the file with the server
+address and the token that the setup command of `wireroost add` writes.
+  --profile NAME   Before COMMAND: use the profile of participant NAME, as in
+                   wireroost.ps1 --profile win/builder read CHAT --wait 60
+                   (--profile=NAME is the same). The file is NAME.curl, with
+                   the / of NAME written as _, in ~/.config/wireroost
+                   (wireroost.sh) or %LOCALAPPDATA%\wireroost (wireroost.ps1).
+  WIREROOST_PROFILE      The same from the environment; --profile wins over it.
+  WIREROOST_CURL_CONFIG  Used when no profile is named: the path of the profile.
+  WIREROOST_URL          The server address. It wins over the address in the
+                         profile; a profile without an address needs it.
+With none of the first three the command fails: it never picks a profile itself.
+
+Numbers (--wait, --timeout, --limit, --max-bytes and all IDs) are decimal;
+leading zeros are allowed: 08 is 8. Ranges: --wait 0..120, --timeout 0..86400,
+--limit 1..50, --max-bytes 16384..65536, ID 0..9223372036854775807. They are
+checked before the server is contacted.
+
+No request waits for the server for good. One that does not wait for
+messages is given up after 60 seconds, and send, history and get, which may
+carry a megabyte, after 300; WIREROOST_TIMEOUT sets another number of seconds
+(1..3600) for all of them. A request that waits for messages may last its
+wait and 15 seconds more. A send that failed (the server busy, no connection)
+is tried again, and the last try has the whole time once more, so a send ends
+after twice its limit at the latest. One that was given up may have been stored:
+the message names the key to repeat it with, and the server stores a
+repeat with the same key once.
+
+Exit codes: 0 - success; 1 - usage error, the server is unreachable or no
+response was received in time; 2 - the server answered with an error, or a
+numeric argument is not a number or is out of range; 3 - messages were
+returned but could not be acknowledged (they will come again); 4 - the answer
+could not be written to the output; a page of read or wait is then not
+acknowledged and will come again.
+'@
+}
+
+function Fail([string]$message) {
+    [Console]::Error.WriteLine("wireroost: $message")
+    exit 1
+}
+
+# The arguments of this call. Every documented call is "powershell -File
+# wireroost.ps1 ...", and with -File PowerShell takes an argument that starts
+# with a dash and has a colon in it for a parameter with its value and cuts it
+# in two at the colon: the text "- Build 3.8.4: ready" would arrive as two
+# arguments and "- step 2: tests" without its colon. The command line of the
+# process has every argument as it was given, so when this script is the file
+# the process was started with, the arguments are taken from there: what
+# follows the name of this script.
+#
+# In any other call $args is what was given, and it is used as it is: a call
+# from a PowerShell session or from another script, with -Command, or
+# dot-sourced. Such a call has the line it was made with ($MyInvocation.Line);
+# the call made by -File has none.
+#
+# A program that runs PowerShell inside itself and calls this script through
+# its API has no such line either, and hands over $args whole, while the
+# command line is that of the program: taken from there, the text of another
+# call would be sent. So the command line is used only when this is the
+# console of PowerShell (the API runs a script under another host) and this
+# script is the first script file named on the command line, the one that
+# PowerShell was started with: a script that calls this one through the API
+# comes before it there. And it is not trusted further than that: what was
+# taken from it has to agree with $args in everything that -File leaves
+# alone, the arguments that do not start with a dash.
+$all = @($args | ForEach-Object { [string]$_ })
+if (-not $MyInvocation.Line -and $PSCommandPath -and $Host.Name -ceq 'ConsoleHost') {
+    try {
+        $given = @([Environment]::GetCommandLineArgs())
+        $own = $PSCommandPath -replace '\A.*[\\/]', ''
+        $at = 0
+        for ($i = 1; $i -lt $given.Count -and $at -eq 0; $i++) {
+            $isOwn = [string]::Equals(($given[$i] -replace '\A.*[\\/]', ''), $own, [StringComparison]::OrdinalIgnoreCase)
+            if (-not $isOwn -and $given[$i] -notmatch '\.ps1\z') { continue }
+            if ($isOwn) { $at = $i }
+            break
+        }
+        if ($at -gt 0) {
+            $tail = @()
+            if ($at + 1 -lt $given.Count) { $tail = @($given[($at + 1)..($given.Count - 1)]) }
+            # The arguments with a dash are not compared: PowerShell cuts one
+            # in two, takes the colon out of it, or drops it when it is the
+            # last one and ends with a colon.
+            $agrees = $true
+            $j = 0
+            foreach ($one in $tail) {
+                if (-not $agrees) { break }
+                # A dash of any kind: PowerShell takes the long ones for a dash too.
+                if ($one -cmatch '\A[-\u2013\u2014\u2015]') { continue }
+                while ($j -lt $all.Count -and $all[$j] -cne $one) { $j += 1 }
+                $agrees = $j -lt $all.Count
+                $j += 1
+            }
+            if ($agrees) { $all = @($tail | ForEach-Object { [string]$_ }) }
+        }
+    } catch { }
+} elseif ($MyInvocation.Line -and $all -cnotcontains '--') {
+    # In such a call PowerShell takes a bare -- for itself and drops it, and
+    # what follows would be read as flags: "send CHAT -- '--json'" would send
+    # the standard input. The text of the call still has it. The statement is
+    # taken from the call stack, since the line alone can be a part of it, and
+    # read by the parser of PowerShell; the call itself is the command in it
+    # that begins where this script was called. A call that passes on what a
+    # function was given (@args) does not show it, so then the call of that
+    # function is looked at the same way.
+    $dropped = $false
+    try {
+        $stack = @(Get-PSCallStack)
+        $from = $MyInvocation
+        for ($level = 1; $level -lt $stack.Count; $level++) {
+            $passedOn = $false
+            $statement = $stack[$level].Position
+            $parsed = $null
+            $parseErrors = $null
+            $tree = [System.Management.Automation.Language.Parser]::ParseInput([string]$statement.Text, [ref]$parsed, [ref]$parseErrors)
+            $isCall = { param($node) $node -is [System.Management.Automation.Language.CommandAst] }
+            foreach ($call in $tree.FindAll($isCall, $true)) {
+                $line = $call.Extent.StartLineNumber + $statement.StartLineNumber - 1
+                $column = $call.Extent.StartColumnNumber
+                if ($call.Extent.StartLineNumber -eq 1) { $column += $statement.StartColumnNumber - 1 }
+                if ($line -ne $from.ScriptLineNumber -or $column -ne $from.OffsetInLine) { continue }
+                foreach ($part in $call.CommandElements) {
+                    if ($part -is [System.Management.Automation.Language.CommandParameterAst] -and $part.Extent.Text -ceq '--') { $dropped = $true }
+                    if ($part -is [System.Management.Automation.Language.VariableExpressionAst] -and $part.Splatted) { $passedOn = $true }
+                }
+            }
+            if ($dropped -or -not $passedOn) { break }
+            $from = $stack[$level].InvocationInfo
+        }
+    } catch { }
+    if ($dropped) {
+        Fail "PowerShell dropped the -- of this call before the wrapper got it. Put it in quotes: send CHAT '--' TEXT"
+    }
+}
+# The profile name: --profile before the command, else WIREROOST_PROFILE.
+# ($profile itself is a variable of PowerShell, so the name is kept in $profileName.)
+# --json asks for the JSON answer. It is a flag of the wrapper before the
+# command and a flag of the command after it: each command takes it where it
+# takes its own flags. It is never looked for in the value of another flag or
+# in the text of status.
+$script:json = $false
+# What asks the server for plain text, as a parameter of a query; nothing
+# with --json, and the answer is then JSON. A command asks for this once its
+# arguments are read.
+function Get-Form {
+    if ($script:json) { return @() }
+    return @('format=text')
+}
+$profileName = [string]$env:WIREROOST_PROFILE
+$profileFrom = 'WIREROOST_PROFILE'
+$haveProfile = $profileName -ne ''
+$first = 0
+while ($first -lt $all.Count) {
+    if ($all[$first] -ceq '--json') {
+        $script:json = $true
+        $first += 1
+    } elseif ($all[$first] -ceq '--profile') {
+        if ($first + 1 -ge $all.Count) { Fail '--profile: requires a value' }
+        $profileName = $all[$first + 1]; $profileFrom = '--profile'; $haveProfile = $true
+        $first += 2
+    } elseif ($all[$first].StartsWith('--profile=', [StringComparison]::Ordinal)) {
+        $profileName = $all[$first].Substring(10); $profileFrom = '--profile'; $haveProfile = $true
+        $first += 1
+    } else {
+        break
+    }
+}
+
+if ($first -ge $all.Count) { Show-Usage; exit 1 }
+$cmd = $all[$first]
+$rest = @()
+if ($all.Count -gt $first + 1) { $rest = @($all[($first + 1)..($all.Count - 1)]) }
+# Commands are matched by case, as wireroost.sh matches them.
+if ($cmd -cin @('-h', '--help', 'usage')) { Show-Usage; exit 0 }
+# --json right after the command, for every command.
+while ($rest.Count -gt 0 -and $rest[0] -ceq '--json') {
+    $script:json = $true
+    $rest = @($rest | Select-Object -Skip 1)
+}
+# -h or --help in the first place after a command prints the usage text, as it
+# does in the place of the command. Without this "wait --help" would wait for
+# messages in a chat named --help.
+if ($rest.Count -gt 0 -and $rest[0] -cin @('-h', '--help')) { Show-Usage; exit 0 }
+# The same right after the chat name: "send CHAT --help" is a call for this
+# text and must not send the message --help.
+if ($cmd -cin @('read', 'wait', 'send', 'ack', 'history', 'get') -and $rest.Count -gt 1 -and $rest[1] -cin @('-h', '--help')) {
+    Show-Usage; exit 0
+}
+# These commands have neither flags with values nor free text: --json is the
+# flag in any place among their arguments, and so is --raw of get.
+$raw = $false
+if ($cmd -cin @('help', 'chats', 'agents', 'ack', 'get') -and $rest -ccontains '--json') {
+    $script:json = $true
+    $rest = @($rest | Where-Object { $_ -cne '--json' })
+}
+if ($cmd -ceq 'get' -and $rest -ccontains '--raw') {
+    $raw = $true
+    $rest = @($rest | Where-Object { $_ -cne '--raw' })
+}
+
+if ($haveProfile) {
+    # A participant name: one or two parts of 1-64 characters [a-z0-9-] with a /
+    # between them. Nothing else gets into a file name.
+    if ($profileName -cnotmatch '\A[a-z0-9-]{1,64}(/[a-z0-9-]{1,64})?\z') {
+        Fail "${profileFrom}: a participant name is expected, such as win/builder: 1-64 characters [a-z0-9-], at most one /"
+    }
+    # DoNotVerify: the path is wanted also when the directory is not there yet.
+    $profileDir = [Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')
+    if (-not $profileDir) { Fail 'the directory of the profiles is unknown: the home directory of this user is not set' }
+    $cfg = Join-Path (Join-Path $profileDir 'wireroost') ($profileName.Replace('/', '_') + '.curl')
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) {
+        Fail "cannot read the profile ${profileName}: $cfg. Check the name, or run the setup command that wireroost add printed for this participant"
+    }
+} else {
+    $cfg = $env:WIREROOST_CURL_CONFIG
+    if (-not $cfg) { Fail 'no profile is selected: pass --profile NAME before the command (or set WIREROOST_PROFILE, or WIREROOST_CURL_CONFIG)' }
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { Fail "cannot read the curl profile: $cfg" }
+}
+# The full path of the profile, for reading it here and for curl. A relative
+# path is one in the current location of PowerShell, where the check above
+# looked and where curl starts. The methods of .NET would look in the
+# directory of the process, which is another one after a Set-Location in a
+# session that calls this script. Messages show the path as it was given.
+$cfgPath = (Resolve-Path -LiteralPath $cfg).ProviderPath
+# A path in WIREROOST_CURL_CONFIG may lead to something that is not a regular
+# file, such as a named pipe. What is read from there is gone, so the wrapper
+# does not look into it and hands it to curl untouched, as it always did: the
+# address then has to be in WIREROOST_URL. PowerShell does not tell such a
+# file from a regular one, test does; on Windows a profile is taken for a file.
+$regular = $true
+if (-not $haveProfile -and $env:OS -ne 'Windows_NT') {
+    try { & test -f $cfgPath; $regular = $LASTEXITCODE -eq 0 } catch { $regular = $true }
+}
+
+# The server address: WIREROOST_URL, else the line of the profile that starts
+# with $urlMark. For curl that line is a comment. The address read from the
+# file is checked before it is used: http:// or https://, then printable ASCII
+# without spaces. The file is read by this script itself: its lines, the token
+# among them, do not leave this process.
+$urlMark = '# wireroost-url: '
+$found = @()
+if ($regular) {
+    # Bytes and not ReadAllText: a byte order mark has to be seen, not skipped.
+    # A zero byte is dropped, as bash drops it when wireroost.sh reads the file.
+    try {
+        $text = $utf8.GetString([System.IO.File]::ReadAllBytes($cfgPath)).Replace([string][char]0, '')
+    } catch {
+        if ($haveProfile) { Fail "cannot read the profile ${profileName}: $cfg. Check the name, or run the setup command that wireroost add printed for this participant" }
+        Fail "cannot read the curl profile: $cfg"
+    }
+    # A line that begins with the UTF-8 byte order mark is not accepted: curl
+    # takes the mark for a part of an option name (it skips spaces and tabs
+    # before it), and what it does then depends on its version: the line is
+    # dropped, or the whole file is refused with an error of curl's own.
+    # Editors on Windows put the mark at the start of a file; it gets into the
+    # middle when two such files are joined.
+    $mark = [string][char]0xFEFF
+    $number = 0
+    foreach ($line in ($text -split "`n")) {
+        $number += 1
+        if ($line.TrimStart(' ', "`t").StartsWith($mark, [StringComparison]::Ordinal)) {
+            if ($number -eq 1 -and $line.StartsWith($mark, [StringComparison]::Ordinal)) {
+                Fail "the profile starts with a UTF-8 byte order mark, which curl does not accept: save the file as UTF-8 without a byte order mark: $cfg"
+            }
+            Fail "line $number of the profile starts with a UTF-8 byte order mark, which curl does not accept: remove the mark: $cfg"
+        }
+        if ($line.StartsWith($urlMark, [StringComparison]::Ordinal)) { $found += $line.Substring($urlMark.Length) }
+    }
+}
+$base = $env:WIREROOST_URL
+if (-not $base) {
+    if ($found.Count -eq 0) {
+        if (-not $haveProfile) { Fail 'set WIREROOST_URL, for example http://roost.local:8080' }
+        Fail "the profile $profileName has no server address: $cfg has no line '${urlMark}URL'. Set WIREROOST_URL, or run the setup command that wireroost add printed for this participant again"
+    }
+    if ($found.Count -ne 1) { Fail "the profile has more than one server address line ('${urlMark}URL'), leave one: $cfg" }
+    $base = $found[0]
+    if ($base.EndsWith("`r")) { $base = $base.Substring(0, $base.Length - 1) }
+    if ($base -cnotmatch '\Ahttps?://[\x21-\x7E]+\z') {
+        Fail "the server address in the profile is not valid: it must start with http:// or https:// and have no spaces or control characters: $cfg"
+    }
+}
+$text = $null
+$base = $base.TrimEnd('/')
+
+# In Windows PowerShell the name curl is taken by an alias; what is needed is curl.exe.
+$curl = 'curl'
+if ($env:OS -eq 'Windows_NT') { $curl = 'curl.exe' }
+
+$tmpOut = [System.IO.Path]::GetTempFileName()
+$tmpIn = [System.IO.Path]::GetTempFileName()
+# The headers of the answer to read: they tell about the page of a text answer.
+$tmpHdr = [System.IO.Path]::GetTempFileName()
+
+function Remove-Temp {
+    Remove-Item -LiteralPath $tmpOut, $tmpIn, $tmpHdr -Force -ErrorAction SilentlyContinue
+}
+
+# Returns 0 on a 2xx answer, 2 when the server answered with an error and 1
+# when there is no answer. The response body stays in $tmpOut. Only a real
+# connection failure is reported as "server unreachable"; any other curl
+# failure is named for what it is. $script:unsent is set when curl gave up
+# before sending anything. $script:took is how long the request lasted, in
+# seconds with a fraction, as curl measured it.
+#
+# Every request has a time limit: a server that takes the connection and then
+# says nothing must not hold the caller for good. The connection has to be
+# there in 15 seconds and the whole request done in $script:timeLimit; a caller
+# that needs another limit (a wait, a large text) gives its own --max-time in
+# $extra, where the last one counts.
+$script:unsent = $false
+$script:took = ''
+$script:timeLimit = '60'
+function Invoke-Call([string]$method, [string]$path, [string[]]$extra) {
+    $curlArgs = @('-sS', '--config', $cfgPath, '--connect-timeout', '15', '--max-time', $script:timeLimit,
+        '-X', $method, '-o', $tmpOut, '-w', '%{http_code} %{time_total} %{num_connects}')
+    if ($extra) { $curlArgs += $extra }
+    $curlArgs += "$base$path"
+    $script:unsent = $false
+    $out = & $curl @curlArgs
+    $rc = $LASTEXITCODE
+    $parts = @("$out".Trim() -split ' ')
+    $code = $parts[0]
+    $connects = ''
+    if ($parts.Count -gt 1) { $connects = $parts[$parts.Count - 1] }
+    $script:took = ''
+    if ($parts.Count -gt 2) { $script:took = $parts[1] }
+    if ($rc -ne 0) {
+        if ($rc -in @(5, 6, 7)) {
+            $msg = "server $base is unreachable"
+        } elseif ($rc -eq 28) {
+            # curl uses one code for "could not connect in time" and "connected,
+            # but no answer in time"; only the first means the server is away.
+            if ($connects -eq '' -or $connects -eq '0') {
+                $msg = "server $base is unreachable: the connection was not established in the allotted time"
+            } else {
+                $msg = "server $base did not answer in the allotted time (the connection was established)"
+            }
+        } elseif ($rc -in @(1, 2, 3, 4)) {
+            $script:unsent = $true
+            $msg = "the request was not sent: curl rejected the call (code $rc, its message is above). Check the server address and the curl profile"
+        } elseif ($rc -eq 26) {
+            $script:unsent = $true
+            # Code 26 is a read error: of the data to send and, in newer versions
+            # of curl, also of a profile with a line curl does not accept.
+            $msg = 'the request was not sent: curl could not read the data to send or the profile (code 26, its message is above)'
+        } elseif ($rc -eq 23) {
+            $msg = 'the server response could not be saved to the temporary file (curl code 23)'
+        } elseif ($rc -in @(35, 51, 53, 54, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91)) {
+            $msg = "the secure connection to $base was not established: TLS error (curl code $rc, its message is above)"
+        } elseif ($rc -in @(18, 52, 55, 56, 92)) {
+            $msg = "the connection to server $base broke before a response arrived (curl code $rc)"
+        } else {
+            $msg = "curl failed (code $rc, its message is above); no server response was received"
+        }
+        [Console]::Error.WriteLine("wireroost: $msg")
+        return 1
+    }
+    if ("$code" -match '^2\d\d$') { return 0 }
+    [Console]::Error.WriteLine("wireroost: HTTP $code")
+    [Console]::Error.WriteLine((Get-Body))
+    return 2
+}
+
+# The standard input as it is, for the body of a request. It is not read as
+# text: bytes that are not UTF-8 would be replaced and sent, and the server
+# refuses them, as it should. Only a byte order mark at the start is left out:
+# Windows PowerShell puts one before what it pipes into a program.
+function Save-Input {
+    $in = [Console]::OpenStandardInput()
+    $read = New-Object System.IO.MemoryStream
+    $in.CopyTo($read)
+    $bytes = $read.ToArray()
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    $file = [System.IO.File]::Create($tmpIn)
+    try { $file.Write($bytes, $start, $bytes.Length - $start) } finally { $file.Dispose() }
+}
+
+function Get-Body {
+    return [System.IO.File]::ReadAllText($tmpOut, $utf8)
+}
+
+# [Console]::Out silently swallows the error of a closed pipe, but read must know
+# whether the output took the page. So with redirected output the write goes
+# straight to the standard output handle. If it cannot be opened,
+# [Console]::Out is used, as before.
+function Open-RawStdout {
+    try {
+        if (-not [Console]::IsOutputRedirected) { return $null }
+        if ($env:OS -eq 'Windows_NT') {
+            Add-Type -Namespace WireRoost -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);'
+            $handle = [WireRoost.Native]::GetStdHandle(-11)
+        } else {
+            $handle = [IntPtr]1
+        }
+        $safe = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($handle, $false)
+        return New-Object System.IO.FileStream($safe, [System.IO.FileAccess]::Write)
+    } catch {
+        return $null
+    }
+}
+$rawOut = Open-RawStdout
+$script:writeFailed = $false
+
+# Prints the response body. If the output did not take all of it, sets $script:writeFailed.
+function Write-Body([switch]$NoNewline) {
+    $body = Get-Body
+    if (-not $NoNewline) { $body += [Environment]::NewLine }
+    try {
+        if ($null -ne $rawOut) {
+            # The bytes as they came: read as text, they would lose a byte
+            # order mark at their start.
+            if ($NoNewline) { $bytes = [System.IO.File]::ReadAllBytes($tmpOut) } else { $bytes = $utf8.GetBytes($body) }
+            $rawOut.Write($bytes, 0, $bytes.Length)
+            $rawOut.Flush()
+        } else {
+            [Console]::Out.Write($body)
+            [Console]::Out.Flush()
+        }
+    } catch {
+        $script:writeFailed = $true
+    }
+}
+
+# Prints the answer of a command in the form that was asked for. JSON comes
+# without a line end and gets one here; text has its own.
+function Write-Answer {
+    if ($script:json) { Write-Body } else { Write-Body -NoNewline }
+}
+
+# What the headers of a text page say about it: first and last (the IDs at
+# the ends of the page, $null when it has no messages), more, cut, skipped
+# (the three numbers of the note about a first read, or $null), and paged,
+# which is $true when the headers of a page were there at all. A value that
+# is not a plain decimal number is taken as absent. The names are matched in
+# any letter case; if the answer came in several parts (a proxy may send an
+# interim one first), the last part counts.
+function Get-PageHeaders {
+    $numbers = @{}
+    $page = @{ paged = $false; more = $false; cut = $false }
+    foreach ($line in ([System.IO.File]::ReadAllText($tmpHdr, $utf8) -split "`n")) {
+        if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+        if ($line.StartsWith('HTTP/', [StringComparison]::Ordinal)) {
+            $numbers = @{}
+            $page = @{ paged = $false; more = $false; cut = $false }
+            continue
+        }
+        if ($line -cnotmatch '\A[Xx]-[^:]*:') { continue }
+        $at = $line.IndexOf(':')
+        $name = $line.Substring(0, $at).ToLowerInvariant()
+        $value = $line.Substring($at + 1).Trim(' ')
+        if ($name -ceq 'x-wireroost-has-more') {
+            $page.paged = $true
+            if ($value -ceq 'true') { $page.more = $true }
+        } elseif ($name -ceq 'x-wireroost-truncated') {
+            if ($value -ceq 'true') { $page.cut = $true }
+        } elseif ($name -cin @('x-wireroost-first-id', 'x-wireroost-last-id', 'x-wireroost-skipped-count',
+                'x-wireroost-skipped-to-you', 'x-wireroost-skipped-before')) {
+            if ($value -cmatch '\A(0|[1-9][0-9]{0,18})\z') { $numbers[$name] = $value }
+        }
+    }
+    $page.first = $null; $page.last = $null; $page.skipped = $null
+    # Both ends of the page or neither.
+    if ($numbers.ContainsKey('x-wireroost-first-id') -and $numbers.ContainsKey('x-wireroost-last-id')) {
+        $page.first = $numbers['x-wireroost-first-id']; $page.last = $numbers['x-wireroost-last-id']
+    }
+    if ($numbers.ContainsKey('x-wireroost-skipped-count') -and $numbers.ContainsKey('x-wireroost-skipped-to-you') -and
+            $numbers.ContainsKey('x-wireroost-skipped-before')) {
+        $page.skipped = @($numbers['x-wireroost-skipped-count'], $numbers['x-wireroost-skipped-to-you'],
+            $numbers['x-wireroost-skipped-before'])
+    }
+    return $page
+}
+
+function Stop-With([int]$code) {
+    Remove-Temp
+    exit $code
+}
+
+# A name that starts with - is not taken for a chat name, though the server
+# allows such a name: in "wait --keep" or "send --to NAME TEXT" the chat was
+# left out, and the flag must not become the chat.
+function Test-Chat([string]$chat) {
+    if ($chat.StartsWith('-', [StringComparison]::Ordinal)) {
+        Remove-Temp
+        Fail "${cmd}: the chat name comes first, and $chat is a flag, not a chat name (a name that starts with - is not accepted here)"
+    }
+    if ($chat -cnotmatch '\A[a-z0-9-]{1,64}\z') {
+        Remove-Temp
+        Fail 'chat name: 1-64 characters from [a-z0-9-]'
+    }
+}
+
+# Prints the answer and ends the script with code 4 if the output did not
+# take all of it: the caller of the wrapper then has no answer, and a zero
+# exit code would say that it has. (read and wait have more to say in that
+# case and do it themselves.)
+function Show-Answer([switch]$Raw) {
+    if ($Raw) { Write-Body -NoNewline } else { Write-Answer }
+    if ($script:writeFailed) {
+        [Console]::Error.WriteLine('wireroost: the answer could not be written to the output')
+        Stop-With 4
+    }
+}
+
+# $a <= $b for decimal strings without leading zeros. Compared as text, so
+# values longer than a machine word are handled too.
+function Test-Le([string]$a, [string]$b) {
+    if ($a.Length -ne $b.Length) { return $a.Length -lt $b.Length }
+    return [string]::CompareOrdinal($a, $b) -le 0
+}
+
+# Returns $value as a base-10 integer in $min..$max, as text without leading
+# zeros ("08" is 8). No [int] casts here: they fail on long values. A bad value
+# ends the script with code 2, before any request.
+$maxId = '9223372036854775807'
+function Get-Int([string]$name, [string]$value, [string]$min, [string]$max) {
+    if ($value -cmatch '\A[0-9]+\z') {
+        $v = $value.TrimStart('0')
+        if ($v -eq '') { $v = '0' }
+        if ((Test-Le $min $v) -and (Test-Le $v $max)) { return $v }
+    }
+    Remove-Temp
+    [Console]::Error.WriteLine("wireroost: ${name}: must be an integer from $min to $max")
+    exit 2
+}
+
+function Get-Id([string]$name, [string]$value) { return Get-Int $name $value '0' $maxId }
+function Get-Bytes([string]$name, [string]$value) { return Get-Int $name $value '16384' '65536' }
+
+# A time in seconds with a fraction, as curl prints it ("120.034512"), in whole
+# milliseconds. What is not such a number counts as 0.
+function Get-Millis([string]$time) {
+    if ($time -cmatch '\A([0-9]{0,9})(?:[^0-9]([0-9]*))?\z') {
+        $whole = "$($Matches[1])"; $frac = "$($Matches[2])"
+        if ($whole + $frac -ne '') {
+            if ($whole -eq '') { $whole = '0' }
+            return [int64]$whole * 1000 + [int64](($frac + '000').Substring(0, 3))
+        }
+    }
+    return [int64]0
+}
+
+# The value of a flag: the next argument. Without it the call stops with an error.
+function Get-Value([string]$flag, [int]$i) {
+    if ($i + 1 -ge $rest.Count) {
+        Remove-Temp
+        Fail "${flag}: requires a value"
+    }
+    return [string]$rest[$i + 1]
+}
+
+# The value of a numeric flag. A missing one is an empty string, so it is
+# reported like any other bad number.
+function Get-Raw([int]$i) {
+    if ($i + 1 -ge $rest.Count) { return '' }
+    return [string]$rest[$i + 1]
+}
+
+function Join-Query([string[]]$parts) {
+    if ($parts.Count -eq 0) { return '' }
+    return '?' + ($parts -join '&')
+}
+
+# The seconds a request that does not wait for messages may last:
+# $script:timeLimit for a short one, $longLimit for one that may carry a text of
+# a megabyte. WIREROOST_TIMEOUT sets both.
+$longLimit = '300'
+if ($env:WIREROOST_TIMEOUT) {
+    $script:timeLimit = Get-Int 'WIREROOST_TIMEOUT' $env:WIREROOST_TIMEOUT '1' '3600'
+    $longLimit = $script:timeLimit
+}
+
+switch -CaseSensitive ($cmd) {
+    'help' {
+        $rc = Invoke-Call 'GET' '/help' @()
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer -Raw
+    }
+    'chats' {
+        $rc = Invoke-Call 'GET' "/chats$(Join-Query @(Get-Form))" @()
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    'agents' {
+        $rc = Invoke-Call 'GET' "/agents$(Join-Query @(Get-Form))" @()
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    { $_ -cin @('read', 'wait') } {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        $chat = $rest[0]; Test-Chat $chat
+        $waiting = $cmd -ceq 'wait'
+        $wait = '0'; $total = '600'; $keep = $false; $limit = $null; $start = $null
+        $maxBytes = $env:WIREROOST_MAX_BYTES; $maxBytesName = 'WIREROOST_MAX_BYTES'
+        if (-not $maxBytes) { $maxBytes = '16384' }
+        $i = 1
+        while ($i -lt $rest.Count) {
+            # Flags are matched by case, as wireroost.sh matches them.
+            switch -CaseSensitive ($rest[$i]) {
+                '--wait' {
+                    if ($waiting) { Remove-Temp; Fail "${cmd}: unexpected argument $($rest[$i])" }
+                    $wait = Get-Int '--wait' (Get-Raw $i) '0' '120'; $i += 2
+                }
+                '--timeout' {
+                    if (-not $waiting) { Remove-Temp; Fail "${cmd}: unexpected argument $($rest[$i])" }
+                    $total = Get-Int '--timeout' (Get-Raw $i) '0' '86400'; $i += 2
+                }
+                '--limit' { $limit = Get-Int '--limit' (Get-Raw $i) '1' '50'; $i += 2 }
+                '--max-bytes' { $maxBytesName = '--max-bytes'; $maxBytes = Get-Bytes '--max-bytes' (Get-Raw $i); $i += 2 }
+                '--start-at' {
+                    $start = Get-Value '--start-at' $i
+                    if ($start -cnotin @('tail', 'start', 'end')) { Remove-Temp; Fail '--start-at: tail, start or end' }
+                    $i += 2
+                }
+                '--keep' { $keep = $true; $i += 1 }
+                '--json' { $script:json = $true; $i += 1 }
+                default { Remove-Temp; Fail "${cmd}: unexpected argument $($rest[$i])" }
+            }
+        }
+        $maxBytes = Get-Bytes $maxBytesName $maxBytes
+        # The longest one request of wait lasts: what the server allows, or less.
+        $slice = '120'
+        if ($waiting) {
+            if ($env:WIREROOST_WAIT_SLICE) { $slice = $env:WIREROOST_WAIT_SLICE }
+            $slice = Get-Int 'WIREROOST_WAIT_SLICE' $slice '1' '120'
+        }
+        # read is one request for new messages. wait is the same request again
+        # and again, each for the seconds that are left but no longer than a
+        # slice, until a page has messages or the time is out. The answer that
+        # ends the loop is then handled below exactly as the answer of read is.
+        # Any error ends the wait at once: no retries.
+        #
+        # The time left is counted in milliseconds from what curl measured for
+        # each request. curl uses a clock that does not move when the clock of
+        # the machine is set. A request that came back with nothing counts for
+        # at least the seconds it asked for, so the number of requests is
+        # bounded even if something answers at once.
+        #
+        # --start-at goes with the first request. The server writes the position
+        # of a reader on the first request for a chat, a chat without messages
+        # too, and every later request goes on from that position, so start_at
+        # no longer matters. It would matter only if the position were lost on
+        # the way (the chat deleted, the server restarted while its disk was
+        # full): for that case a later request never says end, which would skip
+        # what was posted since the wait began, but tail.
+        $left = [int64]$total * 1000; $asked = $start
+        while ($true) {
+            $sec = [int64]$wait
+            if ($waiting) { $sec = [Math]::Min([int64][Math]::Floor(($left + 999) / 1000), [int64]$slice) }
+            $q = @("wait=$sec", "max_bytes=$maxBytes")
+            if ($null -ne $limit) { $q += "limit=$limit" }
+            if ($null -ne $asked) { $q += "start_at=$asked" }
+            $q += @(Get-Form)
+            $extra = @('--max-time', "$($sec + 15)")
+            # The text of a page is its messages alone: a message cannot say where
+            # the page ends. What the page has besides them comes in the headers.
+            if (-not $script:json) { $extra += @('-D', $tmpHdr) }
+            $rc = Invoke-Call 'GET' "/c/$chat/new$(Join-Query $q)" $extra
+            if ($rc -ne 0) { Stop-With $rc }
+            # What the page says about itself: $last is $null when it has no messages,
+            # $before is the ID that the history hint names, $skipped is $null or the
+            # three numbers of the note about a first read. $empty is $true when the
+            # answer is a whole page that has no messages.
+            $paged = $true
+            if ($script:json) {
+                $page = (Get-Body) | ConvertFrom-Json
+                $messages = @($page.messages)
+                $last = $page.last_id
+                $before = ''
+                if ($messages.Count -gt 0) { $before = "$($messages[0].id - 1)" }
+                $skipped = $null
+                if ($null -ne $page.skipped) { $skipped = @($page.skipped.count, $page.skipped.to_you, $page.skipped.before) }
+                $cut = @($messages | Where-Object { $_.truncated }).Count -gt 0
+                $more = [bool]$page.has_more
+                $empty = $messages.Count -eq 0
+            } else {
+                $page = Get-PageHeaders
+                $paged = $page.paged
+                $last = $page.last
+                $before = ''
+                if ($null -ne $page.first) { $before = "$([decimal]$page.first - 1)" }
+                $skipped = $page.skipped
+                $cut = $page.cut
+                $more = $page.more
+                # A page with messages begins with the line of the first one, and its
+                # headers must name its two ends: the last ID is what gets acknowledged.
+                # Without them the headers count as lost, however many of the others came.
+                if ($null -eq $last -and (Get-Body).StartsWith('#', [StringComparison]::Ordinal)) { $paged = $false }
+                $empty = $paged -and $null -eq $last
+            }
+            if (-not $waiting -or -not $empty) { break }
+            $ms = Get-Millis $script:took
+            if ($ms -lt $sec * 1000) { $ms = $sec * 1000 }
+            $left -= $ms
+            if ($left -le 0) { break }
+            if ($asked -ceq 'end') { $asked = 'tail' }
+        }
+        # The acknowledgement goes only after the page is successfully written to the output.
+        Write-Answer
+        if ($script:writeFailed) {
+            [Console]::Error.WriteLine('wireroost: the page could not be written to the output; it is not acknowledged and will come again')
+            Stop-With 4
+        }
+        if (-not $paged) {
+            [Console]::Error.WriteLine('wireroost: the answer came without the X-WireRoost headers that tell where the page ends, so nothing is acknowledged: the messages will come again. Something between this machine and the server removes them; read with --json until that is fixed')
+            Stop-With 3
+        }
+        if ($null -ne $skipped) {
+            [Console]::Error.WriteLine("wireroost: this is your first read of this chat, earlier messages are not shown: $($skipped[0]) (addressed to you: $($skipped[1])). To see them: wireroost.ps1 history $chat --before $($skipped[2])")
+        }
+        if ($cut) {
+            [Console]::Error.WriteLine("wireroost: long messages are shown as their beginning (truncated). Full text: wireroost.ps1 get $chat ID")
+        }
+        if ($null -ne $last -and -not $keep) {
+            $rc = Invoke-Call 'POST' "/c/$chat/ack?id=$last" @()
+            if ($rc -eq 0) {
+                [Console]::Error.WriteLine("wireroost: acknowledged up to ID $last. If the output was cut off, these messages are in the history: wireroost.ps1 history $chat --after $before")
+            } else {
+                [Console]::Error.WriteLine('wireroost: messages were returned but not acknowledged: they will come again')
+                Stop-With 3
+            }
+        } elseif ($null -ne $last) {
+            [Console]::Error.WriteLine("wireroost: not acknowledged (--keep). After processing: wireroost.ps1 ack $chat $last")
+        }
+        if ($more) { [Console]::Error.WriteLine('wireroost: there are more messages, repeat read') }
+    }
+    'inbox' {
+        $wait = '0'; $q = @()
+        $i = 0
+        while ($i -lt $rest.Count) {
+            # Flags are matched by case, as wireroost.sh matches them.
+            switch -CaseSensitive ($rest[$i]) {
+                '--wait' { $wait = Get-Int '--wait' (Get-Raw $i) '0' '120'; $i += 2 }
+                '--to-me' { $q = @('to_me=true'); $i += 1 }
+                '--json' { $script:json = $true; $i += 1 }
+                default { Remove-Temp; Fail "inbox: unexpected argument $($rest[$i])" }
+            }
+        }
+        # Nothing is acknowledged here: the answer is a summary, not the messages.
+        $q = @("wait=$wait") + $q + @(Get-Form)
+        $rc = Invoke-Call 'GET' "/inbox$(Join-Query $q)" @('--max-time', "$([int]$wait + 15)")
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    'send' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        $chat = $rest[0]; Test-Chat $chat
+        $q = @(); $key = ''; $file = ''; $text = $null; $fromInput = $false
+        $keyRule = '--key: from 1 to 200 characters of printable ASCII, no " and no \, and not spaces alone'
+        $twice = 'send: the text is given twice; put it in quotes'
+        $i = 1
+        while ($i -lt $rest.Count) {
+            # Flags are matched by case, as wireroost.sh matches them.
+            $a = $rest[$i]
+            if ($a -ceq '--to') {
+                $v = Get-Value '--to' $i
+                if ($v -cnotmatch '\A[a-z0-9/-]+\z') { Remove-Temp; Fail '--to: a participant such as win/builder, characters [a-z0-9-] and /' }
+                $q += "to=$($v -replace '/', '%2F')"; $i += 2
+            } elseif ($a -ceq '--type') {
+                $v = Get-Value '--type' $i
+                if ($v -cnotmatch '\A[a-z]+\z') { Remove-Temp; Fail '--type: message, request, response, status, result or error' }
+                $q += "type=$v"; $i += 2
+            } elseif ($a -ceq '--reply-to') {
+                $v = Get-Id '--reply-to' (Get-Raw $i); $q += "reply_to=$v"; $i += 2
+            } elseif ($a -ceq '--ack') {
+                $v = Get-Id '--ack' (Get-Raw $i); $q += "ack=$v"; $i += 2
+            } elseif ($a -ceq '--key') {
+                $key = Get-Value '--key' $i
+                # The key goes to curl as an argument. Windows PowerShell 5.1
+                # passes an argument on without escaping it, so a quote in the
+                # key, or a backslash at its end, would begin other arguments of
+                # curl: other headers, another address for the token. Neither
+                # character is accepted, though the server would take them.
+                # Spaces alone are no key: curl sends no header for them.
+                if ($key -cnotmatch '\A[\x20-\x7E]{1,200}\z' -or $key -cmatch '["\\]' -or $key.Trim(' ') -eq '') {
+                    Remove-Temp; Fail $keyRule
+                }
+                $i += 2
+            } elseif ($a -ceq '--file') {
+                $file = Get-Value '--file' $i
+                if (-not $file) { Remove-Temp; Fail '--file: requires a file path' }
+                $i += 2
+            } elseif ($a -ceq '--json') {
+                $script:json = $true; $i += 1
+            } elseif ($a -cin @('-h', '--help')) {
+                Remove-Temp; Show-Usage; exit 0
+            } elseif ($a -ceq '--') {
+                # What follows is the text, whatever it begins with.
+                if ($i + 1 -ge $rest.Count) { Remove-Temp; Fail 'send: -- is followed by the text' }
+                if ($null -ne $text -or $i + 2 -lt $rest.Count) { Remove-Temp; Fail $twice }
+                $text = $rest[$i + 1]; $i += 2
+            } elseif ($a.StartsWith('--', [StringComparison]::Ordinal)) {
+                # Not sent as a text: a mistyped flag, or one of another command,
+                # would become a message for everyone in the chat.
+                Remove-Temp
+                Fail "send: unknown flag $a. To send a text that starts with --, put -- before it, or use --file or the standard input"
+            } else {
+                if ($null -ne $text) { Remove-Temp; Fail $twice }
+                if ($a -ceq '-') { $text = ''; $fromInput = $true } else { $text = $a }
+                $i += 1
+            }
+        }
+        $source = $tmpIn
+        if ($file) {
+            if ($null -ne $text) { Remove-Temp; Fail 'send: the text is given twice, as an argument and with --file' }
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { Remove-Temp; Fail "cannot read the file: $file" }
+            $source = (Resolve-Path -LiteralPath $file).ProviderPath
+        } else {
+            if ($null -eq $text) {
+                # Without a text the standard input is the text, as it always was.
+                # At a terminal that is a call that sits and waits for typing, which
+                # an agent takes for a hang: there the text has to be asked for with -.
+                if (-not [Console]::IsInputRedirected) {
+                    Remove-Temp; Fail 'send: no text. Give TEXT, --file PATH, or - to read the text from the standard input'
+                }
+                $fromInput = $true
+            }
+            # The body is sent from a file in UTF-8 without a BOM, so the console encoding does not affect it.
+            if ($fromInput) { Save-Input } else { [System.IO.File]::WriteAllText($tmpIn, $text, $utf8) }
+        }
+        $ownKey = [bool]$key
+        if (-not $key) { $key = 'as-' + [Guid]::NewGuid().ToString('N') }
+        # A request that timed out is not tried again: the time to begin retries
+        # ends when the time of one request does.
+        $extra = @('-H', "Idempotency-Key: $key", '-H', 'Content-Type: text/plain; charset=utf-8',
+            '--max-time', $longLimit, '--retry', '3', '--retry-delay', '2', '--retry-max-time', $longLimit,
+            '--data-binary', "@$source")
+        $q += @(Get-Form)
+        $rc = Invoke-Call 'POST' "/c/$chat$(Join-Query $q)" $extra
+        if ($rc -ne 0) {
+            # If the outcome is unknown or the server refused, the same key allows a retry without a duplicate.
+            if ($rc -eq 1 -and -not $script:unsent) { [Console]::Error.WriteLine('wireroost: it is unknown whether the message arrived') }
+            [Console]::Error.WriteLine("wireroost: to repeat this send without a duplicate, add --key $key")
+            Stop-With $rc
+        }
+        Write-Answer
+        if ($script:writeFailed) {
+            [Console]::Error.WriteLine('wireroost: the message was sent, but the answer with its ID could not be written to the output')
+            [Console]::Error.WriteLine("wireroost: to repeat this send without a duplicate, add --key $key")
+            Stop-With 4
+        }
+        if (-not $ownKey) { [Console]::Error.WriteLine("wireroost: the key of this send: $key") }
+    }
+    'ack' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        Test-Chat $rest[0]; $id = Get-Id 'ID' (Get-Raw 0)
+        $rc = Invoke-Call 'POST' "/c/$($rest[0])/ack$(Join-Query (@("id=$id") + @(Get-Form)))" @()
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    'history' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        $chat = $rest[0]; Test-Chat $chat
+        $q = @()
+        $i = 1
+        while ($i -lt $rest.Count) {
+            switch -CaseSensitive ($rest[$i]) {
+                '--after' { $v = Get-Id '--after' (Get-Raw $i); $q += "after=$v"; $i += 2 }
+                '--before' { $v = Get-Id '--before' (Get-Raw $i); $q += "before=$v"; $i += 2 }
+                '--limit' { $v = Get-Int '--limit' (Get-Raw $i) '1' '50'; $q += "limit=$v"; $i += 2 }
+                '--max-bytes' { $v = Get-Bytes '--max-bytes' (Get-Raw $i); $q += "max_bytes=$v"; $i += 2 }
+                '--json' { $script:json = $true; $i += 1 }
+                default { Remove-Temp; Fail "history: unexpected argument $($rest[$i])" }
+            }
+        }
+        $q += @(Get-Form)
+        $rc = Invoke-Call 'GET' "/c/$chat$(Join-Query $q)" @('--max-time', $longLimit)
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    'get' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        Test-Chat $rest[0]; $id = Get-Id 'ID' (Get-Raw 0)
+        if ($rest.Count -gt 2) { Remove-Temp; Fail "get: unexpected argument $($rest[2])" }
+        # The message comes the way read shows it: under its first line, indented,
+        # control characters as symbols. Its text as it was sent, which can hold
+        # lines that look like lines of the server, is printed only when --raw
+        # asks for it.
+        $form = 'format=text'
+        if ($script:json) { $form = 'format=json' }
+        if ($raw) {
+            if ($script:json) { Remove-Temp; Fail 'get: --raw and --json do not go together' }
+            $form = $null
+        }
+        $rc = Invoke-Call 'GET' "/c/$($rest[0])/messages/$id$(Join-Query @($form | Where-Object { $_ }))" @('--max-time', $longLimit)
+        if ($rc -ne 0) { Stop-With $rc }
+        if ($raw) { Show-Answer -Raw } else { Show-Answer }
+    }
+    'status' {
+        if ($rest.Count -lt 1 -or $rest[0] -cnotin @('working', 'waiting', 'idle', 'blocked')) {
+            Remove-Temp; Fail 'status: working, waiting, idle or blocked'
+        }
+        # Everything after the state is the text, a word --json too.
+        $text = ''
+        if ($rest.Count -gt 1) { $text = ($rest[1..($rest.Count - 1)] -join ' ') }
+        [System.IO.File]::WriteAllText($tmpIn, $text, $utf8)
+        $extra = @('-H', 'Content-Type: text/plain; charset=utf-8', '--data-binary', "@$tmpIn")
+        $rc = Invoke-Call 'POST' "/status$(Join-Query (@("state=$($rest[0])") + @(Get-Form)))" $extra
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    default {
+        Remove-Temp
+        Show-Usage
+        exit 1
+    }
+}
+Remove-Temp
+exit 0

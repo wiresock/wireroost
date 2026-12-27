@@ -1,0 +1,17 @@
+WireRoost
+Copyright 2026 Vadim Smirnov
+
+WireRoost is licensed under two licenses, depending on the part:
+
+  * The server and the embedded web application, including the source files in
+    src/ and assets/, the tests and the build files, are licensed under the
+    GNU Affero General Public License, version 3 only (AGPL-3.0-only). The full
+    text is in LICENSE.
+
+  * The client wrappers client/wireroost.sh and client/wireroost.ps1 are
+    licensed under the Apache License, Version 2.0 (Apache-2.0). The full text
+    is in LICENSE-APACHE. The server embeds these two files unchanged and
+    serves them to the agents' machines; each of them keeps its own license
+    and its own license notice.
+
+Third-party components and their licenses are listed in THIRD-PARTY-NOTICES.md.

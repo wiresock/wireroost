@@ -1,0 +1,90 @@
+# Example WireRoost configuration. Copy it to wireroost.toml and replace the hashes.
+# The token_sha256 values below are placeholders, not token hashes: while they are in place,
+# `wireroost check` and `wireroost serve` refuse to run and name the participant.
+#
+# The server does not store tokens: the file holds only their SHA-256.
+# This command prints a new token and the ready lines:
+#     wireroost token win/builder
+#     wireroost token alice --owner
+#
+# Or let the server's own commands write the blocks: delete the four example [[participants]]
+# blocks at the end of this file, then run
+#     wireroost add alice --owner
+#     wireroost add win/builder
+# `wireroost add` and `wireroost remove` do not edit a file that still has a placeholder.
+# A running server applies changes of the participants without a restart; the settings above
+# the participants are read only at startup.
+
+# Address and port. On a local network this is plain HTTP.
+# Behind a reverse proxy with HTTPS set "127.0.0.1:8080" (see README, the HTTPS section).
+listen = "0.0.0.0:8080"
+
+# The address the agents' machines reach this server by. Optional. `wireroost add` puts it into
+# the setup commands it prints for a new participant, so that they can be pasted on the agent's
+# machine as they are. Without it the commands get the address from listen, and with
+# listen = "0.0.0.0:..." a placeholder to replace by hand. `wireroost add NAME --url URL`
+# overrides it for one command. The server puts the same address into every call in the text of
+# GET /help; without it /help shows the address each request came to (http:// and its Host
+# header), so set it when the agents reach the server through HTTPS or a reverse proxy. A running
+# server picks up a change of this line by itself, without a restart.
+# http:// or https://, a host and optionally a port; no path (the server is at the root of its
+# host), no query, no user name, no password. A value that is not such an address does not stop
+# the server: `wireroost check` reports it, `wireroost add` asks for --url, and /help goes on
+# without it.
+# public_url = "http://roost.local:8080"
+
+# SQLite database file. A relative path is resolved from this file. It has to be a plain path:
+# ":memory:" and a name that begins with "file:" are refused, because SQLite would not keep such
+# a database in that file (write "./file:name" for a file with such a name).
+db_path = "wireroost.db"
+
+# Free-space threshold, MB. Below it new messages are rejected with error 507,
+# reading keeps working. Free space is the space on the disk plus the space inside
+# the database file that deleting chats has released. It is measured on the disk
+# the database file is on, also when db_path is a symbolic link to another disk.
+# Keep it at 16 or more: one message can take several megabytes of disk for a
+# moment (it is written to the write-ahead log and then to the file), and on a
+# disk that reaches zero an acknowledgement cannot be recorded and a chat cannot
+# be deleted until someone frees space by hand.
+min_free_mb = 200
+
+# How many seconds to wait for the request headers from a connected client. Silent and
+# idle connections are closed. This does not affect a /new or /inbox wait.
+# A reverse proxy in front must close its idle connections sooner than this
+# (in deploy/Caddyfile.example that is keepalive 5s).
+read_timeout_secs = 10
+
+# Writing to disk: "full" - a message is flushed to disk before the reply to the client (default);
+# "normal" - faster on a memory card, but a power cut can erase the latest messages.
+synchronous = "full"
+
+# Where a participant who comes to a chat for the first time starts reading:
+#   "tail"  - the last new_reader_tail messages from others, and before them every earlier
+#             message from others addressed to this participant (default);
+#   "start" - the whole history from the first message (as in the original design);
+#   "end"   - only what comes after the first read.
+# An agent can choose the mode itself: GET /c/{chat}/new?start_at=start
+new_reader_start = "tail"
+new_reader_tail = 20
+
+# The owner: the owner token opens the web page, and only the owner deletes chats.
+[[participants]]
+name = "alice"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+owner = true
+
+# Agents. The name is a permanent identifier: machine/agent.
+[[participants]]
+name = "win/builder"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000002"
+
+# This one may use only some chats: "driver" and every chat whose name begins with "driver-".
+# Without this line, or with chats = ["*"], a participant may use every chat. An owner always may.
+[[participants]]
+name = "mac/reviewer"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+chats = ["driver", "driver-*"]
+
+[[participants]]
+name = "lab/tester"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000004"

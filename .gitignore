@@ -1,0 +1,31 @@
+target/
+dist/
+*.db
+*.db-wal
+*.db-shm
+wireroost.toml
+# The temporary file of `wireroost add` and `wireroost remove`
+# (src/manage.rs), which holds the token hashes of the configuration. It is
+# gone when the command ends; one of a command that was killed stays until
+# the next one. The second line is for a configuration with any other name,
+# the earlier one below included.
+.wireroost.toml.*.tmp
+.*.toml.*.tmp
+# The participants a server manages for its database (src/managed.rs), which
+# may have any name: names, chats and token hashes. With the temporary file of
+# a change and the lock file.
+participants.toml
+*.participants.toml
+.participants.toml.*.tmp
+.*.participants.toml.*.tmp
+.participants.toml.lock
+.*.participants.toml.lock
+# The configuration under the product's earlier name, kept during the
+# rollback window of the migration; it holds token hashes.
+agentsync.toml
+# Left by the migration tools.
+wireroost-migration.json
+*.before-rollback-*
+*.curl
+node_modules/
+__pycache__/
