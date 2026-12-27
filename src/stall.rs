@@ -266,7 +266,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_reader_too_slow_for_the_buffer_is_not_cut_off() {
-        let (mut conn, mut client) = pair(Duration::from_millis(400)).await;
+        // Well above the pause of the reader and the step in which the
+        // client's side confirms what it took, so that a runner that holds
+        // the reader back for a while does not look like a client that stopped.
+        let limit = Duration::from_millis(2000);
+        let (mut conn, mut client) = pair(limit).await;
         // Large buffers, as the system gives a fast connection.
         let size: libc::c_int = 4 * 1024 * 1024;
         // SAFETY: the option takes one int.
@@ -275,6 +279,21 @@ mod tests {
                 conn.io.inner().as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
+                (&raw const size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        // A small receive buffer of the client, whatever the host gives by
+        // default: a write then waits for the reader through several of the
+        // steps in which the client's side confirms what it took, and stays
+        // blocked for longer than the limit.
+        let size: libc::c_int = 8 * 1024;
+        // SAFETY: the option takes one int.
+        unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&client),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
                 (&raw const size).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
@@ -300,10 +319,7 @@ mod tests {
             write(&mut conn, &chunk).await.expect("the client reads");
             longest = longest.max(began.elapsed());
         }
-        assert!(
-            longest > Duration::from_millis(400),
-            "{longest:?}: proves nothing"
-        );
+        assert!(longest > limit, "{longest:?}: proves nothing");
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _client = tokio::task::spawn_blocking(move || reader.join().unwrap())
             .await
