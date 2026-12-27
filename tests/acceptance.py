@@ -1226,7 +1226,7 @@ def e_backup_export(srv):
     assert leftovers(srv.dir) == []
 
 
-# The commands of the restore scripts in the README, each through this stand-in. It counts the calls and
+# The commands of the restore scripts in docs/backup-and-restore.md, each through this stand-in. It counts the calls and
 # makes the ones named in $FAULTS ("CALL:HOW", where CALL is the number of the call or COMMAND#N) go wrong:
 # fail (nothing done), after (done, but reported as failed), partial (the target cut short, as on a full
 # disk), damage (the target damaged, success reported), term and kill (done, then the script gets the signal).
@@ -1272,7 +1272,7 @@ exit $rc
 """
 
 
-@scenario("Restore, the two scripts of the README as they stand there: a backup goes in place of a running "
+@scenario("Restore, the two scripts of docs/backup-and-restore.md as they stand there: a backup goes in place of a running "
           "server's database and of a crashed one whose changes are all in the -wal, the old database is in the "
           "safety directory and the second script brings it back; an invalid backup, a staging file that is there "
           "already or cannot be made, a failure of each step, and the script ended by a signal after each of its "
@@ -1297,8 +1297,8 @@ def e_restore(srv):
 
 
 def restore_scripts(srv, top):
-    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-        section = re.search(r"^## Restore\n(.*?)^## ", f.read(), re.M | re.S).group(1)
+    with open(os.path.join(ROOT, "docs", "backup-and-restore.md"), encoding="utf-8") as f:
+        section = re.search(r"^## Restore\n(.*?)(?=^## |\Z)", f.read(), re.M | re.S).group(1)
     scripts = re.findall(r"^```bash\n(.*?)^```$", section, re.M | re.S)
     assert len(scripts) == 2, len(scripts)
     ctl, tools, data, saved = (os.path.join(top, n) for n in ("ctl", "tools", "data", "saved"))
@@ -1385,7 +1385,7 @@ def restore_scripts(srv, top):
         return os.path.join(top, f"safe-{count[0]}")
 
     def script(which, faults="", **paths):
-        """Runs a script of the README, with the paths at its top set, and returns how it ended."""
+        """Runs a script of docs/backup-and-restore.md, with the paths at its top set, and returns how it ended."""
         text = scripts[which]
         for name, value in paths.items():
             text, n = re.subn(rf"^{name}=.*$", lambda _: f"{name}={shlex.quote(value)}", text, flags=re.M)

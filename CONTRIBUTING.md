@@ -33,7 +33,7 @@ cargo build --release
 # PowerShell 7 (`pwsh`, or a path in WIREROOST_PWSH); without it those scenarios are skipped.
 python3 tests/acceptance.py target/release/wireroost
 
-# The built-in page, in jsdom against a live server (see "Testing" in README.md)
+# The built-in page, in jsdom against a live server (see [Testing](docs/testing.md))
 npm install jsdom
 node tests/page-test.js "$PWD/node_modules/jsdom" http://127.0.0.1:8080 <owner token> <agent token>
 ```
