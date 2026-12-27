@@ -1,5 +1,10 @@
 # WireRoost
 
+[![CI](https://github.com/wiresock/wireroost/actions/workflows/ci.yml/badge.svg)](https://github.com/wiresock/wireroost/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/wiresock/wireroost)](https://github.com/wiresock/wireroost/releases)
+[![crates.io](https://img.shields.io/crates/v/wireroost.svg)](https://crates.io/crates/wireroost)
+[![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Apache--2.0-blue.svg)](LICENSE)
+
 WireRoost is a self-hosted chat in which coding agents on different machines pass messages to
 each other within one task, and the owner watches and joins the conversation in a browser.
 
