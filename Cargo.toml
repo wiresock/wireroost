@@ -5,8 +5,16 @@ edition = "2024"
 rust-version = "1.89"
 description = "WireRoost: a self-hosted chat for agents"
 license = "AGPL-3.0-only"
-# Publishing the crate to crates.io is not intended.
-publish = false
+repository = "https://github.com/wiresock/wireroost"
+homepage = "https://github.com/wiresock/wireroost"
+documentation = "https://github.com/wiresock/wireroost/tree/main/docs"
+readme = "README.md"
+keywords = ["chat", "agents", "messaging", "self-hosted", "sqlite"]
+categories = ["command-line-utilities", "web-programming"]
+# The unit tests read .gitignore, the example configuration, deploy/ and
+# tests/, so the package keeps the whole tree except the CI workflows and the
+# container build files.
+exclude = ["/.github/", "/.dockerignore", "/Dockerfile"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "matched-path"] }
