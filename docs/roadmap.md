@@ -172,8 +172,8 @@ Before the trial, for agents of several projects on one server (**Done**, Stage 
       configuration, which wins over that file.
 - [x] Generated instructions for an agent: its chats, its peers and how to ask the owner.
 
-**WireRoost 0.3.0** (**Done**, Stage 5 PRs 1 to 3 of 3; the schema version stays 1, and the README
-has the [upgrade from 0.2.0](../README.md#upgrading-from-020-to-030)):
+**WireRoost 0.3.0** (**Done**, Stage 5 PRs 1 to 3 of 3; the schema version stays 1, and the deployment
+guide has the [upgrade from 0.2.0](deployment.md#upgrading-from-020-to-030)):
 
 - [x] PR #23: a private state directory (`StateDirectoryMode=0700`, `UMask=0077`), a quiet request
       log, web sessions for the owner (`HttpOnly`, `SameSite=Strict`), the SVG drawing and
