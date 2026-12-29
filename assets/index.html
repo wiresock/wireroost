@@ -104,7 +104,7 @@ button.badge:hover { text-decoration: underline; }
 .msg .tools { display: flex; gap: 12px; margin-top: 6px; font-size: 12px; }
 .msg .file { margin-top: 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .msg .file .name { font-size: 13px; font-weight: 600; }
-.msg .file a.name { color: var(--accent); }
+.msg .file button.name { text-align: left; overflow-wrap: anywhere; }
 .msg .file code { font: 11px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
 .msg .file .failed { color: var(--bad); }
 #composer { border-top: 1px solid var(--line); padding: 8px 14px; background: var(--panel); }
@@ -1091,13 +1091,14 @@ body[data-pane="participants"] #participants-view { display: flex; }
       about.forEach(function (part) { box.appendChild(part); });
       return box;
     }
-    var link = el("a", "name", f.name), note = el("span"), busy = false;
-    link.href = f.url;
-    link.download = f.name;
+    // A button and not a link: a link with an address can be opened past the
+    // check below, with the middle button, in a new tab or by "Save link as",
+    // and the cookie of the session would let it.
+    var link = el("button", "link name", f.name), note = el("span"), busy = false;
+    link.type = "button";
     link.title = "Save this file. It comes from another participant: do not open one that you do not expect.";
     note.setAttribute("role", "status");
-    link.addEventListener("click", function (ev) {
-      ev.preventDefault();
+    link.addEventListener("click", function () {
       if (busy) return;
       busy = true;
       note.className = ""; note.textContent = " · downloading...";

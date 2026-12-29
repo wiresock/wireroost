@@ -174,7 +174,8 @@ there when the server takes no files.
 A message with a file shows its name, its size and its SHA-256 under the text. The name saves the
 file. The page never shows what is in a file, neither a picture nor a text: the bytes come through
 the same request as everything else on the page, and the browser gets them as a download of no
-particular type. The page works out the SHA-256 of what came, and a file that differs from the one in
+particular type. The name is a button and not a link, so there is no way to open the file past the
+check that follows. The page works out the SHA-256 of what came, and a file that differs from the one in
 the message is not saved: the line says that it came damaged. A file that was removed for its age
 keeps its line without the link.
 

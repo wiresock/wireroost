@@ -3947,9 +3947,11 @@ async function until(fn, what, ms = 8000) {
     const name = m.attachments[0].name;
     assert.deepStrictEqual([m.text, m.attachments[0].size, m.attachments[0].sha256], ["Attached: " + name, 70000, sha(bytes)]);
     assert.deepStrictEqual([chip(), say(), at("text").value], [null, "", ""]);
-    const [shown] = files(), link = shown.querySelector("a");
+    const [shown] = files(), link = shown.querySelector("button");
     assert.strictEqual(shown.textContent, name + " 68.4 KiB · SHA-256 " + sha(bytes));
-    assert.deepStrictEqual([link.textContent, link.getAttribute("href"), link.download], [name, m.attachments[0].url, name]);
+    // Nothing to open past the check of the SHA-256: no link to the file anywhere on the page.
+    assert.deepStrictEqual([link.textContent, link.type], [name, "button"]);
+    assert.strictEqual(w.document.querySelector("a[href*=attachments], [src*=attachments]"), null);
     assert.deepStrictEqual([shown.querySelector("img, script, iframe, object, embed, video, audio"), w.__xss], [null, undefined]);
 
     // The name saves the file, as bytes of no type; the feed stays as it is.
@@ -4015,7 +4017,7 @@ async function until(fn, what, ms = 8000) {
     // A download that fails says why, and works again; a file that is gone has no link.
     w.__fetchHook = url => url === m.attachments[0].url ? Promise.resolve(new Response('{"error":"it is gone"}', { status: 410 })) : undefined;
     const second = files()[1];
-    const get = () => second.querySelector("a").dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true }));
+    const get = () => second.querySelector("button").dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true }));
     get();
     await until(() => second.textContent.endsWith(" · Could not download: it is gone"), "the failed download");
     // One whose bytes are not those with the SHA-256 in the message is not saved. The page works that out by
@@ -4047,7 +4049,7 @@ async function until(fn, what, ms = 8000) {
       }) : undefined;
     await agent(`/c/${chat}/attachments?name=old.txt`, { method: "POST", body: "old" });
     await until(() => files().length === 3, "the file that is gone", 10000);
-    assert.ok(!files()[2].querySelector("a") && files()[2].textContent.endsWith(" · no longer on the server"), files()[2].textContent);
+    assert.ok(!files()[2].querySelector("a, button") && files()[2].textContent.endsWith(" · no longer on the server"), files()[2].textContent);
     w.__fetchHook = null;
     // A server that takes no files, or an older one that does not say: no button.
     w.__fetchHook = (url, init) => url === "/chats" ? realFetch(url, init, w).then(r => r.json()).then(c => {
