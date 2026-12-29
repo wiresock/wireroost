@@ -160,14 +160,14 @@ finish() {
       ;;
     stopped)
       rm -f "$NEW"
-      say "FAILED. The database was not touched. Keep the service stopped until the binary and configuration match the database."
+      say "FAILED. The database was not touched. Keep the service stopped until the binary and configuration match the database; only then run: systemctl start wireroost"
       ;;
     switching)
       if [ ! -e "$NEW" ]; then
         say "The backup is in place, but a later step FAILED: see systemctl status wireroost."
       elif put_back; then
         rm -f "$NEW"
-        say "FAILED. The old database is back in place. Keep the service stopped until the binary and configuration match the database."
+        say "FAILED. The old database is back in place. Keep the service stopped until the binary and configuration match the database; only then run: systemctl start wireroost"
       else
         say "FAILED, and so did putting the old database back. $DB is locked (mode 000), so the"
         say "server does not start on it. Follow 'Going back to the old database' in the README."
