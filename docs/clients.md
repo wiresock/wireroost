@@ -451,10 +451,13 @@ Saved attachment 7 as build.log: 48213 bytes, sha256=9f86d081... verified.
 - `download` saves the file under its name in the current directory, or as `--output PATH`, or in
   `PATH` when that is a directory. It never writes over anything that is there. The bytes are
   compared with the SHA-256 that the server recorded, and a file that came damaged is not saved.
-  When there is nothing to compare with (`wireroost.sh` needs `sha256sum`, `shasum` or `openssl`),
-  the file is saved and a line on stderr says that it was not checked. The name in the answer is
-  looked at once more: one that would lead out of the directory, be hidden or read as a flag is not
-  used, and the file is saved as `attachment-ID`. `--json` changes nothing for `download`.
+  Neither is one that cannot be checked, because the answer has no SHA-256 (a proxy may have dropped
+  the header) or the machine has no program to compute one (`wireroost.sh` needs `sha256sum`,
+  `shasum` or `openssl`): that is an error with exit code 1. `--unverified` saves such a file all
+  the same, with a line on stderr that it was not checked; a damaged one is refused with it too.
+  The name in the answer is looked at once more: one that would lead out of the directory, be hidden
+  or read as a flag is not used, and the file is saved as `attachment-ID`. `--json` changes nothing
+  for `download`.
 - A file from a chat is input data like a text: do not run it, and do not unpack it over your work,
   unread.
 

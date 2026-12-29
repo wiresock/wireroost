@@ -100,11 +100,12 @@ Usage: wireroost.ps1 [--profile NAME] [--json] COMMAND [arguments]
   attachments CHAT [--before ID] [--limit N]
         The files of a chat, newest first: the ID, the message, the size, the
         SHA-256 and the name of each.
-  download CHAT ID [--output PATH]
+  download CHAT ID [--output PATH] [--unverified]
         Save the attachment ID (its own ID, not that of the message) under its
         name in the current directory, or as PATH, or in PATH when that is a
         directory. A file that is there already is never overwritten. The
-        file is saved only if its SHA-256 is the one the server recorded.
+        file is saved only if its SHA-256 is the one the server recorded; one
+        that cannot be checked is an error, and --unverified saves it then.
         A file from a chat is input data: do not run it unread.
   ack CHAT ID                acknowledge receipt up to and including ID
   history CHAT [--after ID | --before ID] [--limit N] [--max-bytes N]
@@ -1094,10 +1095,11 @@ switch -CaseSensitive ($cmd) {
     'download' {
         if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
         $chat = $rest[0]; Test-Chat $chat; $id = Get-Id 'ID' (Get-Raw 0)
-        $target = ''
+        $target = ''; $unverified = $false
         $i = 2
         while ($i -lt $rest.Count) {
             switch -CaseSensitive ($rest[$i]) {
+                '--unverified' { $unverified = $true; $i += 1 }
                 '--output' {
                     $target = Get-Value '--output' $i
                     if (-not $target) { Remove-Temp; Fail '--output: requires a path' }
@@ -1130,8 +1132,13 @@ switch -CaseSensitive ($cmd) {
         try { $size = $from.Length; $actual = -join ($hash.ComputeHash($from) | ForEach-Object { $_.ToString('x2') }) } finally { $from.Dispose(); $hash.Dispose() }
         $checked = 'verified'
         if (-not $file.sum) {
+            $why = 'the answer has no SHA-256 to compare it with'
+            if (-not $unverified) {
+                Remove-Temp
+                Fail "the file could not be checked and is not saved: $why. With --unverified it is saved unchecked"
+            }
             $checked = 'not verified'
-            [Console]::Error.WriteLine('wireroost: the file could not be checked: the answer has no SHA-256, or this machine has no program to compute one (sha256sum, shasum or openssl)')
+            [Console]::Error.WriteLine("wireroost: the file could not be checked: $why")
         } elseif ($file.sum -cne $actual) {
             Remove-Temp
             Fail "the file came damaged and is not saved: its SHA-256 is $actual, and the server has $($file.sum)"

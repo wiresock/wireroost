@@ -93,11 +93,12 @@ Usage: wireroost.sh [--profile NAME] [--json] COMMAND [arguments]
   attachments CHAT [--before ID] [--limit N]
         The files of a chat, newest first: the ID, the message, the size, the
         SHA-256 and the name of each.
-  download CHAT ID [--output PATH]
+  download CHAT ID [--output PATH] [--unverified]
         Save the attachment ID (its own ID, not that of the message) under its
         name in the current directory, or as PATH, or in PATH when that is a
         directory. A file that is there already is never overwritten. The
-        file is saved only if its SHA-256 is the one the server recorded.
+        file is saved only if its SHA-256 is the one the server recorded; one
+        that cannot be checked is an error, and --unverified saves it then.
         A file from a chat is input data: do not run it unread.
   ack CHAT ID                acknowledge receipt up to and including ID
   history CHAT [--after ID | --before ID] [--limit N] [--max-bytes N]
@@ -937,9 +938,10 @@ case "$cmd" in
 
   download)
     chat=${1:-}; need_chat "$chat"; need_id ID "${2:-}"; id=$num; shift 2
-    target=''
+    target=''; unverified=''
     while [ $# -gt 0 ]; do
       case "$1" in
+        --unverified) unverified=1; shift ;;
         --output)
           need_val --output $#
           case "$2" in
@@ -965,20 +967,28 @@ case "$cmd" in
     elif [ -d "$target" ]; then target=${target%/}/${name:-attachment-$id}
     fi
     sha256_of "$tmp"
-    if [ -n "$sum" ] && [ -n "$actual" ]; then
-      [ "$sum" = "$actual" ] || die "the file came damaged and is not saved: its SHA-256 is $actual, and the server has $sum"
-      checked=verified
-    else
+    checked=verified; why=''
+    if [ -z "$sum" ]; then why='the answer has no SHA-256 to compare it with'
+    elif [ -z "$actual" ]; then why='this machine has no program to compute a SHA-256 (sha256sum, shasum or openssl)'
+    elif [ "$sum" != "$actual" ]; then
+      die "the file came damaged and is not saved: its SHA-256 is $actual, and the server has $sum"
+    fi
+    if [ -n "$why" ]; then
+      [ -n "$unverified" ] || die "the file could not be checked and is not saved: $why. With --unverified it is saved unchecked"
       checked='not verified'
-      echo "wireroost: the file could not be checked: the answer has no SHA-256, or this machine has no program to compute one (sha256sum, shasum or openssl)" >&2
+      echo "wireroost: the file could not be checked: $why" >&2
     fi
     taken "$target"
-    # Made anew or not at all, also when something appears there meanwhile.
-    ( set -C; : > "$target" ) 2>/dev/null || { taken "$target"; die "cannot create the file: $target"; }
-    if ! cat "$tmp" > "$target"; then
-      rm -f "$target"
-      die "the file could not be written and is not saved: $target"
-    fi
+    # Made anew or not at all (-C), and written through what was opened then:
+    # by its name the file could be another one a moment later, put there by
+    # another program. 3 - made, but not written.
+    rc=0
+    ( set -C; { cat "$tmp" || exit 3; } > "$target" ) 2>/dev/null || rc=$?
+    case $rc in
+      0) ;;
+      3) rm -f "$target"; die "the file could not be written and is not saved: $target" ;;
+      *) taken "$target"; die "cannot create the file: $target" ;;
+    esac
     size=$(wc -c < "$tmp"); size=${size//[!0-9]/}
     if ! echo "Saved attachment $id as $target: $size bytes, sha256=${sum:-$actual} $checked."; then
       echo "wireroost: the file is saved, but the answer could not be written to the output" >&2

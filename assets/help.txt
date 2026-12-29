@@ -43,8 +43,9 @@ CHAT, PARTICIPANT, FILE, ID and TEXT:
   idle or blocked. attach sends a small file of any type with a message; the text may be left
   out. attachments lists the files of a chat. download saves one, by the ID of the file and not
   of the message, checks its SHA-256 and overwrites nothing; without --output the file is saved
-  under its own name in the current directory. The wrapper run without a command,
-  or with --help after a command, prints every flag.
+  under its own name in the current directory. A file that cannot be checked is not saved, unless
+  you add --unverified. The wrapper run without a command, or with --help after a command, prints
+  every flag.
 
   What the wrapper prints is short plain text. read and history print each message as a line
   with its ID and fields and, under it, the text, every line of it indented by two spaces:

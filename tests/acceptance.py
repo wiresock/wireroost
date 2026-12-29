@@ -6531,6 +6531,19 @@ def e_wrapper_attach(srv, w):
     assert rc == 1 and "attach: the text is empty" in err and last()["id"] == before, (rc, out, err)
 
 
+def download_without_tools(srv, download, good):
+    """wireroost.sh on a machine with no program to compute a SHA-256: it asks `command -v` for them, and gets a no."""
+    none = os.path.join(srv.dir, "no-sha256.sh")
+    with open(none, "w", encoding="utf-8") as f:
+        f.write('command() { case "$*" in "-v sha256sum"|"-v shasum"|"-v openssl") return 1 ;; esac; builtin command "$@"; }\n')
+    why = "this machine has no program to compute a SHA-256 (sha256sum, shasum or openssl)"
+    got = download("a.bin", good, BASH_ENV=none)
+    assert got == (1, "", f"wireroost: the file could not be checked and is not saved: {why}. With --unverified it is saved unchecked\n", []), got
+    got = download("a.bin", good, "--unverified", BASH_ENV=none)
+    assert got == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} not verified.\n",
+                   f"wireroost: the file could not be checked: {why}\n", ["a.bin"]), got
+
+
 class FileServer(http.server.BaseHTTPRequestHandler):
     """Answers every request with the headers and the body the scenario has set: a server or a proxy that errs."""
     headers_out, body = (), b""
@@ -6547,8 +6560,10 @@ class FileServer(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@scenario("Wrapper {w}: download saves nothing whose SHA-256 is not the one of the answer, says so when the answer has "
-          "none, and takes no name from an answer that would lead out of the directory, hide the file or read as a flag")
+@scenario("Wrapper {w}: download saves nothing whose SHA-256 is not the one of the answer, also when the answer has "
+          "none or the machine cannot compute one and saves the file then only with --unverified, writes into no file "
+          "that another program put in the place of its own, and takes no name from an answer that would lead out of "
+          "the directory, hide the file or read as a flag")
 def e_wrapper_download_checks(srv, w):
     here = os.path.join(srv.dir, f"checks-{w.tag}")
     os.makedirs(here)
@@ -6556,26 +6571,46 @@ def e_wrapper_download_checks(srv, w):
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{fake.server_address[1]}", WIREROOST_CURL_CONFIG=w.profiles["alice"])
 
-    def download(name, digest, body=b"the file"):
+    def download(name, digest, *flags, body=b"the file", **more_env):
         FileServer.body = body
         FileServer.headers_out = [("Content-Disposition", f"attachment; filename=\"x\"; filename*=UTF-8''{name}")] if name else []
         if digest:
             FileServer.headers_out.append(("X-WireRoost-Sha256", digest))
-        p = subprocess.run(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env, timeout=60)
+        p = subprocess.run(w.cmd + ["download", "chat", "7", *flags], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, encoding="utf-8", env=dict(env, **more_env), timeout=60)
         names = sorted(os.listdir(here))
         for n in names:
+            with open(os.path.join(here, n), "rb") as f:
+                saved[n] = f.read()
             os.remove(os.path.join(here, n))
         return p.returncode, p.stdout, p.stderr, names
 
+    saved = {}
     try:
         good = sha256(b"the file")
-        rc, out, err, names = download("a.bin", sha256(b"another file"))
-        assert (rc, out, names) == (1, "", []) and "came damaged and is not saved" in err and good in err, (rc, out, err, names)
+        for flags in ((), ("--unverified",)):                   # the flag is for a file that cannot be checked, not for a bad one
+            rc, out, err, names = download("a.bin", sha256(b"another file"), *flags)
+            assert (rc, out, names) == (1, "", []) and "came damaged and is not saved" in err and good in err, (rc, out, err, names)
+            assert download("a.bin", good, *flags) == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
+        why = "the answer has no SHA-256 to compare it with"
         for digest in ("", "abc", good.upper()):
-            rc, out, err, names = download("a.bin", digest)
-            assert rc == 0 and names == ["a.bin"] and out.endswith(f"8 bytes, sha256={good} not verified.\n"), (rc, out, err, names)
-            assert "the file could not be checked" in err, err
+            assert download("a.bin", digest) == (
+                1, "", f"wireroost: the file could not be checked and is not saved: {why}. With --unverified it is saved unchecked\n", []), digest
+            assert download("a.bin", digest, "--unverified") == (
+                0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} not verified.\n",
+                f"wireroost: the file could not be checked: {why}\n", ["a.bin"]), digest
+        if w.tag == "sh":
+            download_without_tools(srv, download, good)
+            # Another program takes the file away the moment it is made and puts its own there: that one stays as it is.
+            swap = os.path.join(srv.dir, "swap.sh")
+            with open(swap, "w", encoding="utf-8") as f:
+                f.write("set -T\nswap() {\n  case $1 in 'cat \"$tmp\"'*) ;; *) return ;; esac\n"
+                        "  [ -e a.bin ] || return\n  rm a.bin; echo theirs > a.bin.new; mv a.bin.new a.bin; echo done >> \"$SWAPPED\"\n}\n"
+                        "trap 'swap \"$BASH_COMMAND\"' DEBUG\n")
+            swapped = os.path.join(srv.dir, "swapped")
+            rc, out, err, names = download("a.bin", good, BASH_ENV=swap, SWAPPED=swapped)
+            assert open(swapped).read() == "done\n" and names == ["a.bin"], (rc, out, err, names)
+            assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
         for name in ("..%2Fup", ".bashrc", "-rf", "%2Fetc%2Fpasswd", "a%0Ab", "a%00b", "a%2", "a b", "", "%2E%2E"):
             rc, out, err, names = download(name, good)
             assert (rc, err, names) == (0, "", ["attachment-7"]), (name, rc, out, err, names)
@@ -6711,6 +6746,7 @@ def e_wrappers_agree(srv):
                  ["attachments"], ["attachments", chat, "--limit", "0"], ["attachments", chat, "--Limit", "1"], ["attachments", chat, "x"],
                  ["download", chat], ["download", chat, "x"], ["download", chat, fid, "--output"], ["download", chat, fid, "--output", "-x"],
                  ["download", chat, fid, "--output", path], ["download", chat, fid, "x"], ["download", chat, fid, "--Output", "x"],
+                 ["download", chat, fid, "--Unverified"], ["download", chat, fid, "--unverified", "x"],
                  ["download", "Bad_Chat", fid], ["send", chat, "--name", "x"], ["get", chat, str(ids[0]), "more"], ["get", chat, str(ids[0]), "--raw", "--json"]):
         rc, out, err = same(*args)
         assert rc in (1, 2) and out == "" and err.startswith("wireroost: ") and err.count("\n") == 1, (args, rc, out, err)
@@ -8540,7 +8576,8 @@ def main():
         scenarios = [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11,
                      e_new_reader, e_skipped, e_limits, e_numbers, e_auth_texts, e_check, e_preview, e_status, e_version,
                      e_backup_export, e_restore,
-                     e_attachments, e_attachment_access, e_attachment_limits, e_attachment_storage,
+                     e_attachments, e_attachment_access, e_attachment_limits, e_attachment_interrupted,
+                     e_attachment_storage,
                      e_inbox, e_inbox_wait, e_readers_requests, e_search, e_text_format,
                      e_storage, e_storage_reclaim, e_full_disk, e_timeouts, e_bounds, e_large_downloads, e_dropped_sender,
                      e_participant_commands, e_live_add, e_live_remove, e_reload_invalid, e_slow_edit, e_terminal,
