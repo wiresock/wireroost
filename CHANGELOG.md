@@ -26,6 +26,12 @@ configuration.
 - References to the earlier design draft now say "the original design".
 - The README starts with a short overview and a quick start.
 
+### Fixed
+
+- On macOS the server stops when the terminal it was started from is closed, as on Linux. It
+  took the closing for a request to reload the participants, went on without a terminal and
+  kept the port.
+
 ## [0.3.3] - 2026-12-25
 
 ### Fixed
