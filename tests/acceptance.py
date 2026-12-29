@@ -64,6 +64,12 @@ def process_running(pid):
     return state != "" and not state.startswith("Z")
 
 
+def bash_version():
+    """The major version of the bash the wrapper runs in: 3 on macOS."""
+    return int(subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True, timeout=30).stdout)
+
+
 def unwritable_output():
     """An open file that takes no output: every write to it fails, as on a full disk. macOS has no
     /dev/full; there it is a file that is open for reading only."""
@@ -2293,18 +2299,21 @@ def e_participant_commands(srv):
     # A terminal, a pipe and a file are where output is read: the participant is added.
     master, slave = pty.openpty()
     try:
-        p = subprocess.run(srv.runner + [srv.binary, "add", "mac/on-terminal", "--config", path], stdout=slave,
-                           stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=60)
-        assert p.returncode == 0, (p.returncode, p.stderr)
-        shown_there = b""
-        while select.select([master], [], [], 0.5)[0]:
-            try:
-                piece = os.read(master, 65536)
-            except OSError:
+        p = subprocess.Popen(srv.runner + [srv.binary, "add", "mac/on-terminal", "--config", path], stdout=slave,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        # Read while the command runs, as a terminal does: on macOS one holds about a thousand bytes, and the
+        # command waits for somebody to take them.
+        shown_there, deadline = b"", time.time() + 60
+        while True:
+            ended = p.poll() is not None                # asked first: what it wrote before its end is read below
+            if select.select([master], [], [], 0.5)[0]:
+                shown_there += os.read(master, 65536)
+            elif ended:
                 break
-            if not piece:
-                break
-            shown_there += piece
+            elif time.time() > deadline:
+                p.kill()
+        err = p.communicate()[1]
+        assert p.returncode == 0, (p.returncode, err)
         assert TOKEN_LINE.search(shown_there.decode("utf-8", "replace").replace("\r\n", "\n")), shown_there[:300]
     finally:
         os.close(master)
@@ -2405,8 +2414,17 @@ def e_output_gone(srv):
           "nothing is changed")
 def e_odd_arguments(srv):
     work = os.path.join(os.fsencode(srv.dir), b"odd-\xff-dir")
-    os.mkdir(work)
-    path = os.path.join(work, b"caf\xe9.toml")
+    config, backup, odd_names = b"caf\xe9.toml", b"copy-\xff.db", True
+    try:
+        os.mkdir(work)
+    except OSError as e:
+        if e.errno != errno.EILSEQ:
+            raise
+        # The file system of macOS takes no name that is not UTF-8: the paths are ordinary there, and the
+        # other arguments as odd as elsewhere.
+        work, config, backup, odd_names = os.path.join(os.fsencode(srv.dir), b"odd-dir"), b"cafe.toml", b"copy.db", False
+        os.mkdir(work)
+    path = os.path.join(work, config)
     with open(path, "w", encoding="utf-8") as f:
         f.write('listen = "127.0.0.1:8099"\ndb_path = "people.db"\n')
     p = cli(srv, "add", "alice", "--owner", "--config", path)
@@ -2420,7 +2438,7 @@ def e_odd_arguments(srv):
     p = cli(srv, "remove", "lab/tester", "--config", path)
     assert p.returncode == 0, (p.returncode, p.stderr)
     body = open(path, "rb").read()
-    assert sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    assert sorted(os.listdir(work)) == [config], os.listdir(work)
 
     not_text = "is not valid UTF-8: only a path may hold such bytes"
     for args, say in (([b"caf\xe9"], "unknown command 'caf\ufffd'"),
@@ -2438,21 +2456,22 @@ def e_odd_arguments(srv):
                       (["check-db", b"--\xff"], "unexpected argument '--\ufffd'")):
         p = cli(srv, *args)
         assert p.returncode == 1 and p.stdout == "" and say in p.stderr and "panicked" not in p.stderr, (args, p.returncode, p.stderr)
-    assert open(path, "rb").read() == body and sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    assert open(path, "rb").read() == body and sorted(os.listdir(work)) == [config], os.listdir(work)
 
     # The new file of a backup may have any name. Its directory has to be UTF-8, because SQLite is given
     # the path of the copy as text; a directory that is not is refused in so many words and stays empty.
     out = os.path.join(os.fsencode(srv.dir), b"odd-out")
     os.mkdir(out)
-    copy = os.path.join(out, b"copy-\xff.db")
+    copy = os.path.join(out, backup)
     p = cli(srv, "backup", "--config", srv.cfg_path, copy)
     assert p.returncode == 0 and p.stdout.startswith("Backup written to "), (p.returncode, p.stdout, p.stderr)
-    assert os.listdir(out) == [b"copy-\xff.db"], os.listdir(out)
+    assert os.listdir(out) == [backup], os.listdir(out)
     p = cli(srv, "check-db", "--standalone", copy)
     assert p.returncode == 0 and "schema version 1" in p.stdout, (p.returncode, p.stdout, p.stderr)
-    p = cli(srv, "backup", "--config", srv.cfg_path, os.path.join(work, b"copy.db"))
-    assert p.returncode == 1 and "is not a UTF-8 path" in p.stderr, (p.returncode, p.stderr)
-    assert sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    if odd_names:
+        p = cli(srv, "backup", "--config", srv.cfg_path, os.path.join(work, b"copy.db"))
+        assert p.returncode == 1 and "is not a UTF-8 path" in p.stderr, (p.returncode, p.stderr)
+    assert sorted(os.listdir(work)) == [config], os.listdir(work)
 
 
 @scenario("wireroost check and serve refuse a configuration the server cannot run with: a listen that is not an "
@@ -6751,10 +6770,12 @@ def e_wrapper_profiles(srv, w):
     # The address line may stand anywhere in the file, the last line may lack its line end.
     write(c, header(c) + "# a note\n" + address(url)[:-1])
     assert you("--profile", c) == c
-    # A zero byte in the line is dropped by both wrappers alike: the address they go to is the same.
-    write(c, address(dead.replace("127", "12\x007")) + header(c))
-    rc, out, err = call("--profile", c, "agents")
-    assert rc == 1 and out == "" and f"wireroost: server {dead} is unreachable" in err, (rc, out, err)
+    # A zero byte in the line is dropped by both wrappers alike: the address they go to is the same. The bash 3.2
+    # of macOS cannot do that: for its read a line ends there.
+    if w.kind != "sh" or bash_version() >= 4:
+        write(c, address(dead.replace("127", "12\x007")) + header(c))
+        rc, out, err = call("--profile", c, "agents")
+        assert rc == 1 and out == "" and f"wireroost: server {dead} is unreachable" in err, (rc, out, err)
 
     # A relative path in WIREROOST_CURL_CONFIG is a path in the directory the call is made from, for the
     # wrapper as for curl, also when a shell session moved there after it started: the address and the

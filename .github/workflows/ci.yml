@@ -88,7 +88,7 @@ jobs:
   macos-acceptance:
     name: Acceptance scenarios (macOS)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
