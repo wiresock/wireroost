@@ -11,6 +11,15 @@ configuration.
 
 ### Added
 
+- Small file attachments in chats. A message can bring one file of any type:
+  `POST /c/{chat}/attachments`, `GET /c/{chat}/attachments` and `GET /c/{chat}/attachments/{id}`,
+  the commands `attach`, `attachments` and `download` of both client wrappers, and "Attach a file"
+  with downloads on the web page. All three check the SHA-256 of what they download. Chat
+  exports name the files with their size and SHA-256.
+- The settings `attachment_max_mb` (4), `attachment_total_mb` (256) and `attachment_max_age_days`
+  (0: as long as the message). The files of one participant take half of the total at most.
+- `wireroost check` prints the limits for files and warns when the first start of this version
+  would upgrade the database or refuse it.
 - License files: `LICENSE` (AGPL-3.0-only, for the server and the embedded web page),
   `LICENSE-APACHE` (Apache-2.0, for the client wrappers), `NOTICE` and
   `THIRD-PARTY-NOTICES.md`. The client wrappers carry SPDX license headers.
@@ -20,6 +29,9 @@ configuration.
 
 ### Changed
 
+- **The database schema version is 2.** The first start upgrades the database, and 0.3.3 does not
+  open it after that. Make a backup first; how to upgrade and how to go back is in
+  [docs/deployment.md](docs/deployment.md#upgrading-from-033-attachments-and-schema-version-2).
 - The examples in the README, the example configuration, the help text, the client wrappers,
   the documentation and the tests use neutral names (`alice`, `win/builder`, `lab/tester`,
   `mac/reviewer`, `roost.local`, `release-1-2`).
@@ -36,6 +48,8 @@ configuration.
 - Both client wrappers refuse a profile with a zero byte before they send anything. In bash 3.2
   `wireroost.sh` took the server address only up to that byte, so the token could go to another
   server; elsewhere the byte was dropped.
+- `wireroost.ps1` stopped with Ctrl-C exits with code 130, as `wireroost.sh` does, and removes its
+  temporary files. It exited with code 0, as if all had gone well.
 
 ## [0.3.3] - 2026-12-25
 

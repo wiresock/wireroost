@@ -16,7 +16,7 @@ python3 tests/acceptance.py target/release/wireroost --no-skip   # the same; a s
 ```
 
 `tests/acceptance.py` starts the server on a free port with a temporary configuration and goes
-through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 84
+through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 95
 more checks: a new participant and the `skipped` field (requests addressed to a newcomer long
 before the tail come first, page by page, with the inbox in agreement; `start_at=end` passes
 over them; a participant who waited in an empty chat keeps that position across a server
@@ -36,7 +36,14 @@ backup directories kept at start-up; both export formats with bodies over 16 and
 read position moved), the two scripts of [Restore](backup-and-restore.md#restore), taken from that guide and run with
 stand-ins for `systemctl` and `sudo` (over a running server and over a crashed one with a `-wal`,
 each step failing, and the script killed after each of its commands: the old database or the
-backup is there afterwards, or the server refuses to start, and it never makes a new database), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
+backup is there afterwards, or the server refuses to start, and it never makes a new database), the files of messages (sent with and
+without a text and shown where the message is; the same bytes in a download, always as an attachment
+of a neutral type whatever name and content were sent; a repeat with the same key; no way to a file
+of a chat the participant may not use; a file of exactly the largest size and one byte more, with and
+without a declared length; the total limit and that of one participant; uploads that hang and that are
+broken off; downloads that nobody reads; a chat deleted with its files, also during a download of one; a backup that has them; a
+database of schema version 1 upgraded and taken back with the statements of
+[Deployment](deployment.md#going-back-to-033); files removed for their age), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
 the preview, that it acknowledges nothing, bad parameters) and its wait (a message in a chat
 that exists and in one that does not, the caller's own messages, `to_me`, the time running out,
 a participant removed during the wait), who read a chat (`GET /c/{chat}/readers`: the order of
@@ -115,8 +122,16 @@ a second and a half, to see that the wait is counted by the time the requests to
 participant removed during the wait,
 an unreachable server and a broken connection, each ending the wait after one request; a bad
 `--timeout` and other bad arguments refused before any request; `wireroost.sh` stopped by
-`SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` during the wait, which must end its curl, leave no
-temporary file and not lose the message that comes later. The eleventh is about a participant
+`SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` during the wait, and `wireroost.ps1` by `SIGINT`,
+which must end its curl, exit with 128 plus the number of the signal, leave no temporary file and
+not lose the message that comes later; `wireroost.ps1` stopped by a program that runs it inside
+itself, which must go on. Two scenarios are about files: `attach`, `attachments` and
+`download` (the first of them also with `--json`), and what
+`download` does with an answer whose SHA-256 does not fit or is not there, on a machine that
+cannot compute one, when another program puts a file there while it is saved, when there are no
+hard links or no program that makes them, when it is killed in the middle of the file, and with
+names that would lead out of the directory.
+The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper
 also checks that a flag in the place of the chat name is refused, that `--help` after a command
@@ -174,7 +189,9 @@ without the indexes of requests and replies started at 0 bytes free (it starts, 
 the next start with space creates them), a status reported at each level of free space and
 written by the orderly stop that follows once space is back, a database without the table of statuses
 started at 0 bytes free (a status is answered and shown, a restart before there is room loses
-it, the next start with space creates the table), the participants managed on the page (a change
+it, the next start with space creates the table), a file that has no room (refused, nothing left, texts
+still taken) and a database of schema version 1 (it starts without files and is upgraded once there is
+room), the participants managed on the page (a change
 is refused with `507` and changes nothing), and `wireroost add` with the configuration on the full disk. It needs root
 or permitted unprivileged namespaces; otherwise the scenario is marked `skip`. The wrapper error
 scenarios wait for curl's own timers, so they take about a minute per wrapper.
@@ -289,7 +306,9 @@ than requests at a time, a late answer after a second try and after a sign-out, 
 title, the sound and the notifications with stand-ins for the browser's, the permission, also
 given after a later choice, a browser that refuses to make a notification, plain HTTP, a
 browser without storage or without either, the switches as the only thing stored, a sign-out and
-another owner), "Copy link", the feed, folded logs, sending, per-chat drafts, chats deleted or created again
+another owner), "Copy link", the feed, folded logs, sending, files (chosen, taken back, refused by their size, sent with
+and without a text and once also after a lost answer, shown as text only and saved by a click, one that is
+gone), per-chat drafts, chats deleted or created again
 elsewhere, also the open chat between two polls, text typed while a chat loads, a first page
 that fails and comes with a later poll, late answers of an earlier opening, loading the
 history, deleting a chat, the page as it is sent (one script and one style sheet, nothing that

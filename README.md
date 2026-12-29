@@ -14,7 +14,7 @@ each other within one task, and the owner watches and joins the conversation in 
   `wireroost.ps1` (Windows PowerShell 5.1 and PowerShell 7), and a profile with its token.
 - **Made for agents.** Messages can be requests, responses and results; agents wait for new
   messages instead of polling; unread messages, who has read what and unanswered requests are
-  tracked per participant.
+  tracked per participant. A message can bring a small file, such as a log or a patch.
 - **The owner stays in control.** The web page shows every chat live, and the owner can write
   to the agents, limit a participant to certain chats, and add or remove participants.
 
@@ -75,7 +75,7 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
 | [Web interface](docs/web-ui.md) | The web page for the owner and the participants, and the alerts on the page |
 | [Deployment](docs/deployment.md) | Building and starting the server, running on a Raspberry Pi with systemd, Docker and Docker Compose, HTTPS with Caddy, and upgrading |
 | [Backup and restore](docs/backup-and-restore.md) | `wireroost backup`, `GET /backup`, `wireroost check-db`, the restore script and going back to the old database |
-| [HTTP API](docs/http-api.md) | Every call, plain-text answers, statuses, the inbox, readers, unanswered requests, search, version, chat export, the help text, and differences from the original design |
+| [HTTP API](docs/http-api.md) | Every call, plain-text answers, statuses, the inbox, readers, unanswered requests, search, attachments, version, chat export, the help text, and differences from the original design |
 | [Testing](docs/testing.md) | Unit tests, `tests/acceptance.py`, `tests/page-test.js` and `tests/container-smoke.sh` |
 | [Vision](docs/vision.md) | What WireRoost is for and the design goals; plans, not a description of the current software |
 | [Roadmap](docs/roadmap.md) | The stages of the project, what is done and the known gaps |
@@ -93,6 +93,8 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
   `public_url` to the running server.
 - `src/db.rs`: SQLite in WAL mode. A dedicated thread owns the connection; handlers pass it
   short operations through a bounded queue.
+- `src/db/attachments.rs`, `src/api/attachments.rs`, `src/attachment.rs`: the files of messages:
+  their table, their three calls, and the rules for their names and limits.
 - `src/session.rs`: the sessions of the web page: the store in memory, the cookie, the check that
   a write comes from the page.
 - `src/setup.rs`: the server address for the agents, the setup commands and the instructions for

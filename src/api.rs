@@ -1,7 +1,9 @@
 //! HTTP API of the first version and the embedded web page.
 
 use crate::config::{Config, Participant, StartAt};
-use crate::db::{self, Db, HistoryBound, InboxQuery, NewMessage, NewQuery, PostOutcome, Storage};
+use crate::db::{
+    self, Db, HistoryBound, InboxQuery, NewAttachment, NewMessage, NewQuery, PostOutcome, Storage,
+};
 use crate::error::ApiError;
 use crate::managed::{self, Entry};
 use crate::session::{self, Session, Sessions};
@@ -31,6 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+mod attachments;
+pub use attachments::keep_expiring;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const HELP_TXT: &str = include_str!("../assets/help.txt");
@@ -234,6 +239,11 @@ pub struct AppState {
     search_budget: usize,
     /// Set while a backup copy exists (see `BackupTurn`): one at a time.
     backing_up: Arc<AtomicBool>,
+    /// What the configuration allows for the files of messages.
+    attachments: crate::attachment::Limits,
+    /// The turns there are for taking a file and for sending one out.
+    uploads: attachments::Turns,
+    downloads: attachments::Turns,
     /// A pause between an empty fetch and the start of the wait: for unit tests only.
     #[cfg(test)]
     test_delay: Option<Duration>,
@@ -319,6 +329,9 @@ impl AppState {
             body_timeout: Duration::from_secs(cfg.read_timeout_secs.saturating_mul(3)),
             search_budget: db::SEARCH_BUDGET,
             backing_up: Arc::new(AtomicBool::new(false)),
+            attachments: cfg.attachment_limits(),
+            uploads: attachments::Turns::uploads(),
+            downloads: attachments::Turns::downloads(),
             #[cfg(test)]
             test_delay: None,
             #[cfg(test)]
@@ -662,6 +675,11 @@ pub fn router(state: App) -> Router {
         .route("/c/{chat}/ack", post(ack))
         .route("/c/{chat}/readers", get(readers))
         .route("/c/{chat}/messages/{id}", get(message_text))
+        .route(
+            "/c/{chat}/attachments",
+            get(attachments::list).post(attachments::upload),
+        )
+        .route("/c/{chat}/attachments/{id}", get(attachments::download))
         .merge(participant_routes())
         .layer(DefaultBodyLimit::max(db::MAX_BODY))
         .layer(axum::middleware::from_fn(log_request))
@@ -691,12 +709,15 @@ fn participant_routes() -> Router<App> {
 
 /// The level of a request's line in the log. A successful read is of interest
 /// only when something is looked into: an open web page alone makes several
-/// every 3 seconds. A copy of the database or of a chat leaving the server, a
-/// change and a refusal are always there. `route` is the template of the
-/// route, not the path.
+/// every 3 seconds. A copy of the database, of a chat or of a file leaving the
+/// server, a change and a refusal are always there. `route` is the template of
+/// the route, not the path.
 fn request_log_level(method: &Method, route: &str, status: StatusCode) -> tracing::Level {
     let read = method == Method::GET || method == Method::HEAD;
-    let copy = matches!(route, "/backup" | "/c/{chat}/export");
+    let copy = matches!(
+        route,
+        "/backup" | "/c/{chat}/export" | "/c/{chat}/attachments/{id}"
+    );
     if read && status.is_success() && !copy {
         tracing::Level::DEBUG
     } else {
@@ -1337,8 +1358,9 @@ async fn delete_session(
 
 /// What this build can do, as `GET /version` lists it: sorted, unique and
 /// lowercase, one name per feature a client may look for.
-const CAPABILITIES: [&str; 22] = [
+const CAPABILITIES: [&str; 23] = [
     "agents",         // GET /agents
+    "attachments",    // POST and GET /c/{chat}/attachments, /attachments/{id}
     "backup",         // GET /backup, owner only
     "chat-isolation", // chats a participant may not use: 403 and left out of lists
     "chats",          // GET /chats
@@ -1765,6 +1787,8 @@ async fn chats(
             "disk_free_mb": space.disk.map(|f| f / MB),
             "min_free_mb": app.storage.min_free / MB,
             "low": space.low,
+            // The largest file a message may carry; 0 when no files are taken.
+            "attachment_max_mb": app.attachments.max_file / MB,
         }
     });
     Ok(json_response(StatusCode::OK, body.to_string()))
@@ -2015,6 +2039,7 @@ async fn send(
         idempotency_key: header_value(&headers, "idempotency-key", 200)?,
         ack,
         recipient_known,
+        attachment: None,
         storage: app.storage.clone(),
     };
     let notify = app.notifier();
@@ -3013,6 +3038,8 @@ async fn remove_participant(
 
 #[cfg(test)]
 mod tests {
+    mod attachments;
+
     use super::*;
     use crate::names::{
         COMMAND, DEFAULT_CONFIG, HEADER_PREFIX, PRODUCT, WRAPPER_PS1 as PS1_FILE,
@@ -4724,6 +4751,9 @@ mod tests {
             "wait CHAT --timeout 600",
             "inbox --wait 60",
             "send CHAT",
+            "attach CHAT FILE \"TEXT\"",
+            "attachments CHAT",
+            "download CHAT ID --output FILE",
             "ack CHAT ID",
             "history CHAT",
             "get CHAT ID",
@@ -7823,7 +7853,7 @@ mod tests {
                 json!({
                     "product": "WireRoost",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "installation_id": id,
                     "capabilities": CAPABILITIES,
                 })
@@ -8036,7 +8066,7 @@ mod tests {
         let headers = resp.headers().clone();
         assert_eq!(headers[CONTENT_TYPE], "application/x-sqlite3");
         assert_eq!(headers[CACHE_CONTROL], "no-store");
-        assert_eq!(headers[format!("{HEADER_PREFIX}schema-version")], "1");
+        assert_eq!(headers[format!("{HEADER_PREFIX}schema-version")], "2");
         assert_eq!(
             headers[format!("{HEADER_PREFIX}installation-id")],
             id.as_str()
@@ -8336,6 +8366,8 @@ mod tests {
             (Method::GET, "/chats", 503, Level::INFO),
             (Method::GET, "/backup", 200, Level::INFO),
             (Method::GET, "/c/{chat}/export", 200, Level::INFO),
+            (Method::GET, "/c/{chat}/attachments/{id}", 200, Level::INFO),
+            (Method::GET, "/c/{chat}/attachments", 200, Level::DEBUG),
             (Method::POST, "/c/{chat}", 201, Level::INFO),
             (Method::DELETE, "/c/{chat}", 200, Level::INFO),
             (Method::POST, "/session", 200, Level::INFO),
@@ -8350,7 +8382,7 @@ mod tests {
         }
         // The routes named there are routes of this server.
         let source = include_str!("api.rs");
-        for route in ["/backup", "/c/{chat}/export"] {
+        for route in ["/backup", "/c/{chat}/export", "/c/{chat}/attachments/{id}"] {
             assert!(
                 source.contains(&format!(".route(\"{route}\", get(")),
                 "{route}"

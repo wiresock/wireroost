@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 
+mod attachments;
+use attachments::{ATTACHMENTS_TABLE, add_attachments, has_attachments_table, same_attachment};
+pub use attachments::{
+    Attachment, ListedAttachment, NewAttachment, attachment, attachment_part, attachments,
+    attachments_of, expire_attachments,
+};
+
 /// Limit of a serialized page of history or new messages.
 pub const PAGE_BUDGET: usize = 64 * 1024;
 /// The smallest page limit that can be requested with `max_bytes`.
@@ -161,6 +168,12 @@ impl Db {
         // The thread owns the receiving side of the queue, and gives it up
         // when it ends, however it ends.
         self.tx.closed().await;
+    }
+
+    /// How many operations wait for the database thread: for unit tests only.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
     /// Runs an operation on the database thread.
@@ -584,10 +597,15 @@ fn no_room_for_new_database(file: &Path) -> bool {
 // ---------------------------------------------------------------------------
 // Schema version and installation identity
 
-/// The schema version this build writes and reads: the schema of 0.2.0 with
-/// the `meta` table. It is kept in `PRAGMA user_version`; a database from
-/// before schema versions has 0 there.
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+/// The schema version this build writes and reads. It is kept in `PRAGMA
+/// user_version`; a database from before schema versions has 0 there.
+///
+/// - 1: the schema of 0.2.0 with the `meta` table;
+/// - 2: the table `attachments`.
+///
+/// A server refuses a database of a later version than its own. An older one
+/// is upgraded at start-up (`stamp_schema_version`).
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 /// `PRAGMA application_id` of a WireRoost database: ASCII "WRST".
 pub const WIREROOST_APPLICATION_ID: i32 = 0x5752_5354;
@@ -605,8 +623,9 @@ const META_TABLE: &str = "CREATE TABLE IF NOT EXISTS meta (
 /// What the database says about itself, as `GET /version` reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// `PRAGMA user_version`: `CURRENT_SCHEMA_VERSION`, or 0 while the stamp
-    /// of a database from before schema versions waits for disk space.
+    /// `PRAGMA user_version`: `CURRENT_SCHEMA_VERSION`, or the version an
+    /// older database came with while its upgrade waits for disk space (0
+    /// for one from before schema versions).
     pub schema_version: i32,
     /// Generated once, stored in `meta`, never changed. `None` only while it
     /// waits for disk space.
@@ -618,16 +637,20 @@ pub struct Identity {
 /// The same holds for one at the current version that is not marked with
 /// `WIREROOST_APPLICATION_ID`: this server writes the version and the mark
 /// in one transaction.
-const KNOWN_OBJECTS: [(&str, &str); 9] = [
+const KNOWN_OBJECTS: [(&str, &str); 13] = [
     ("table", "messages"),
     ("table", "cursors"),
     ("table", "chats"),
     ("table", "statuses"),
     ("table", "meta"),
+    ("table", "attachments"),
     ("index", "messages_chat_id"),
     ("index", "messages_idempotency"),
     ("index", "messages_requests"),
     ("index", "messages_replies"),
+    ("index", "attachments_message"),
+    ("index", "attachments_chat"),
+    ("index", "attachments_stored"),
 ];
 
 /// What a column holds, as SQLite derives it from the declared type (its
@@ -639,10 +662,13 @@ const KNOWN_OBJECTS: [(&str, &str); 9] = [
 enum Holds {
     Integer,
     Text,
+    /// The bytes of a file. Text or a number written there would stay what
+    /// it is, but nothing else is ever written.
+    Bytes,
 }
 
 /// The affinity of a declared type, by SQLite's rules (section 3.1 of
-/// "Datatypes In SQLite"), reduced to the two the schema uses.
+/// "Datatypes In SQLite"), reduced to the three the schema uses.
 fn holds(declared: &str) -> Option<Holds> {
     let declared = declared.to_ascii_uppercase();
     if declared.contains("INT") {
@@ -652,6 +678,8 @@ fn holds(declared: &str) -> Option<Holds> {
         .any(|t| declared.contains(t))
     {
         Some(Holds::Text)
+    } else if declared.contains("BLOB") {
+        Some(Holds::Bytes)
     } else {
         None
     }
@@ -661,14 +689,14 @@ fn holds(declared: &str) -> Option<Holds> {
 /// `true` for the ones every version has. Only `messages` has to be there.
 /// `cursors` may lack the columns that came after the 0.1.0 prototype
 /// (`CURSOR_COLUMNS`); `create_schema` adds them. The prototype had no
-/// `chats`, and `statuses` and `meta` came later. The declared types have
-/// not changed since the prototype.
+/// `chats`, `statuses` and `meta` came later, and `attachments` came with
+/// schema version 2. The declared types have not changed since the prototype.
 /// A column of the schema: its name, what it holds, and whether every
 /// version has it.
 type Column = (&'static str, Holds, bool);
 
-const SCHEMA_COLUMNS: [(&str, &[Column]); 5] = {
-    use Holds::{Integer, Text};
+const SCHEMA_COLUMNS: [(&str, &[Column]); 6] = {
+    use Holds::{Bytes, Integer, Text};
     [
         (
             "messages",
@@ -717,10 +745,27 @@ const SCHEMA_COLUMNS: [(&str, &[Column]); 5] = {
             ],
         ),
         ("meta", &[("key", Text, true), ("value", Text, true)]),
+        (
+            "attachments",
+            &[
+                ("id", Integer, true),
+                ("message_id", Integer, true),
+                ("chat", Text, true),
+                ("name", Text, true),
+                ("size", Integer, true),
+                ("sha256", Text, true),
+                ("ts", Text, true),
+                ("stored", Integer, true),
+                ("data", Bytes, true),
+            ],
+        ),
     ]
 };
 
-/// The key of each table but `messages`: its primary key, the target of
+/// The tables whose rows have IDs of their own, given once and never again.
+const ID_TABLES: [&str; 2] = ["messages", "attachments"];
+
+/// The key of each table without such an ID: its primary key, the target of
 /// `ON CONFLICT` (`cursors`, `chats`) and of `INSERT OR IGNORE` (`meta`),
 /// and what keeps one row per name (`statuses`).
 const TABLE_KEYS: [(&str, &[&str]); 4] = [
@@ -730,13 +775,17 @@ const TABLE_KEYS: [(&str, &[&str]); 4] = [
     ("meta", &["key"]),
 ];
 
-/// The indexes of the schema, all on `messages`. Every version made the
-/// first two together with the table; the lookup indexes may be missing.
-const SCHEMA_INDEXES: [(&str, bool); 4] = [
-    ("messages_chat_id", true),
-    ("messages_idempotency", true),
-    ("messages_requests", false),
-    ("messages_replies", false),
+/// The indexes of the schema, with their table. Every version made the
+/// first two together with `messages`; the lookup indexes may be missing, and
+/// those of `attachments` only make lookups faster as well.
+const SCHEMA_INDEXES: [(&str, &str, bool); 7] = [
+    ("messages_chat_id", "messages", true),
+    ("messages_idempotency", "messages", true),
+    ("messages_requests", "messages", false),
+    ("messages_replies", "messages", false),
+    ("attachments_message", "attachments", false),
+    ("attachments_chat", "attachments", false),
+    ("attachments_stored", "attachments", false),
 ];
 
 /// The idempotency index: unique, on these columns in this order, for the
@@ -894,17 +943,19 @@ fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(Strin
 /// that the database has, by what the server's statements need of them:
 ///
 /// - each table is a table, not a view or a virtual table, and has its
-///   columns, each holding integers or text as the schema declares;
-/// - `messages.id` is an `INTEGER PRIMARY KEY AUTOINCREMENT` of a table
-///   with row IDs: an ID comes from `last_insert_rowid` and is never given
-///   again, not even after a chat is deleted;
+///   columns, each holding integers, text or bytes as the schema declares;
+/// - `messages.id` and `attachments.id` are the `INTEGER PRIMARY KEY
+///   AUTOINCREMENT` of a table with row IDs: an ID comes from
+///   `last_insert_rowid` and is never given again, not even after a chat is
+///   deleted;
 /// - `cursors`, `chats`, `statuses` and `meta` have a unique key on exactly
 ///   their key columns (`TABLE_KEYS`), not partial, and no other unique
 ///   index that would refuse a write the server makes;
 /// - `messages_chat_id` is on `(chat, id)`; `messages_idempotency` is
 ///   unique, on `(sender, chat, idempotency_key)`, and if partial then for
 ///   the messages with a key; and no other unique index is on `messages`;
-/// - every index of the schema is on `messages`.
+/// - no unique index is on `attachments`;
+/// - every index of the schema is on its table.
 ///
 /// `None` when nothing is. Reads only, through `sqlite_master` and the
 /// `table_info`, `index_list` and `index_xinfo` pragmas.
@@ -958,6 +1009,7 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
                     let what = match holds_what {
                         Holds::Integer => "integers",
                         Holds::Text => "text",
+                        Holds::Bytes => "the bytes of a file",
                     };
                     return Ok(Some(format!(
                         "the column {table}.{column} is declared {kind:?}, which does not hold {what}"
@@ -966,7 +1018,7 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
                 Some(_) => {}
             }
         }
-        if table == "messages" {
+        if ID_TABLES.contains(&table) {
             // An INTEGER PRIMARY KEY is the row ID only in a table with row
             // IDs; otherwise, and for "INT PRIMARY KEY" or a key of more
             // columns, SQLite keeps the key in an index of its own.
@@ -974,26 +1026,26 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
             let row_id = matches!(key.as_slice(), [(name, kind, _)]
                     if name.eq_ignore_ascii_case("id") && kind.eq_ignore_ascii_case("INTEGER"))
                 && !conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM pragma_index_list('messages', 'main')
+                    "SELECT EXISTS (SELECT 1 FROM pragma_index_list(?1, 'main')
                      WHERE origin = 'pk')",
-                    [],
+                    [table],
                     |r| r.get::<_, bool>(0),
                 )?;
             if !row_id {
-                return Ok(Some(
-                    "the column messages.id is not the INTEGER PRIMARY KEY of the table".into(),
-                ));
+                return Ok(Some(format!(
+                    "the column {table}.id is not the INTEGER PRIMARY KEY of the table"
+                )));
             }
             let autoincrement = sql
                 .to_ascii_uppercase()
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .any(|word| word == "AUTOINCREMENT");
             if !autoincrement {
-                return Ok(Some(
-                    "the column messages.id is not AUTOINCREMENT, so the ID of a deleted message \
+                let row = table.trim_end_matches('s');
+                return Ok(Some(format!(
+                    "the column {table}.id is not AUTOINCREMENT, so the ID of a deleted {row} \
                      could be given again"
-                        .into(),
-                ));
+                )));
             }
         }
         tables.push(table);
@@ -1024,13 +1076,13 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
             )));
         }
     }
-    for (index, required) in SCHEMA_INDEXES {
+    for (index, table, required) in SCHEMA_INDEXES {
         match object(index)? {
             None if required => return Ok(Some(format!("it has no index {index}"))),
             None => {}
-            Some((kind, on, _)) if kind != "index" || !on.eq_ignore_ascii_case("messages") => {
+            Some((kind, on, _)) if kind != "index" || !on.eq_ignore_ascii_case(table) => {
                 return Ok(Some(format!(
-                    "{index} is not an index of the table messages"
+                    "{index} is not an index of the table {table}"
                 )));
             }
             Some(_) => {}
@@ -1085,6 +1137,11 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
                 .into(),
         ));
     }
+    if let Some((index, _)) = unique_indexes(conn, "attachments")?.first() {
+        return Ok(Some(format!(
+            "the table attachments has a unique index {index}, which would refuse writes"
+        )));
+    }
     Ok(None)
 }
 
@@ -1094,10 +1151,11 @@ fn shape_mismatch(conn: &Connection) -> rusqlite::Result<Option<String>> {
 ///
 /// Opened: a new database (nothing in it yet), a database from before schema
 /// versions (version 0, only objects of the schema, a `messages` table among
-/// them; `init` upgrades and stamps it), and one at the current version (with
-/// a `messages` table). The tables and indexes of the schema that are there
-/// must have their shape (`shape_mismatch`). Refused: a newer version, and
-/// anything that is not a database of this server.
+/// them), one of an earlier version, which `init` upgrades and stamps like
+/// it, and one at the current version (with a `messages` table). The tables
+/// and indexes of the schema that are there must have their shape
+/// (`shape_mismatch`). Refused: a newer version, and anything that is not a
+/// database of this server.
 fn classify(conn: &Connection) -> rusqlite::Result<Option<Refusal>> {
     let version = schema_version(conn)?;
     if version > CURRENT_SCHEMA_VERSION {
@@ -1124,7 +1182,7 @@ fn classify(conn: &Connection) -> rusqlite::Result<Option<Refusal>> {
     // Before schema versions nothing marked a database as ours but its
     // objects. A stamped one is marked, and may hold more (an index an
     // operator added, say); it still has `messages`, as every database this
-    // server stamps does. One at the current version without the mark was
+    // server stamps does. One with a version but without the mark was
     // not stamped by this server, which writes both at once: it is held to
     // the list as well.
     if (version == 0 || application == 0)
@@ -1166,21 +1224,23 @@ fn read_identity(conn: &Connection) -> rusqlite::Result<Identity> {
     })
 }
 
-/// Gives a database from before schema versions (or a new one) the current
-/// schema version, the application ID, the `meta` table and an installation
-/// ID, in one transaction; on a database at the current version, stores an
-/// installation ID when it has none. Runs after `create_schema`, so the
-/// schema is complete when the version says so. Writes nothing on a database
-/// that has both.
+/// Brings a database to the current schema version, in one transaction: a new
+/// one, one from before schema versions, and one of an earlier version. The
+/// `meta` table with an installation ID, the table `attachments`, the
+/// application ID and the version are written together, so the schema is
+/// complete when the version says so; it runs after `create_schema`. On a
+/// database at the current version, makes again what someone deleted by hand:
+/// an installation ID, the table `attachments`. No existing row changes, and
+/// nothing is written to a database that has everything.
 ///
 /// True when nothing is left to write. False when the disk has no room: the
-/// database stays as it was, at version 0 or without an ID, works all the
-/// same, and `finish_startup` retries.
+/// database stays as it was, with the version it had, works all the same but
+/// for the files of messages, and `finish_startup` retries.
 fn stamp_schema_version(conn: &mut Connection, new_database: bool) -> rusqlite::Result<bool> {
     let version = schema_version(conn)?;
-    let unstamped = version == 0;
-    if !unstamped && (version != CURRENT_SCHEMA_VERSION || stored_installation_id(conn)?.is_some())
-    {
+    let no_id = stored_installation_id(conn)?.is_none();
+    let no_files = !has_attachments_table(conn)?;
+    if version == CURRENT_SCHEMA_VERSION && !no_id && !no_files {
         return Ok(true);
     }
     let id = random_hex(INSTALLATION_ID_BYTES)
@@ -1188,6 +1248,7 @@ fn stamp_schema_version(conn: &mut Connection, new_database: bool) -> rusqlite::
     let tx = conn.transaction()?;
     let stamped = tx
         .execute_batch(META_TABLE)
+        .and_then(|()| tx.execute_batch(ATTACHMENTS_TABLE))
         .and_then(|()| {
             // An ID that is there already stays.
             tx.execute(
@@ -1196,7 +1257,7 @@ fn stamp_schema_version(conn: &mut Connection, new_database: bool) -> rusqlite::
             )
         })
         .and_then(|_| {
-            if unstamped {
+            if version != CURRENT_SCHEMA_VERSION {
                 tx.execute_batch(&format!(
                     "PRAGMA main.application_id = {WIREROOST_APPLICATION_ID};
                      PRAGMA main.user_version = {CURRENT_SCHEMA_VERSION};"
@@ -1207,33 +1268,38 @@ fn stamp_schema_version(conn: &mut Connection, new_database: bool) -> rusqlite::
         })
         .and_then(|()| tx.commit());
     match stamped {
-        Ok(()) if !unstamped => {
-            tracing::info!("the database had no installation ID: a new one is stored");
-            Ok(true)
-        }
-        Ok(()) if new_database => {
-            tracing::info!(
-                schema_version = CURRENT_SCHEMA_VERSION,
-                "a new database is created with schema version {CURRENT_SCHEMA_VERSION}"
-            );
-            Ok(true)
-        }
+        Ok(()) if new_database => tracing::info!(
+            schema_version = CURRENT_SCHEMA_VERSION,
+            "a new database is created with schema version {CURRENT_SCHEMA_VERSION}"
+        ),
+        Ok(()) if version == 0 => tracing::info!(
+            schema_version = CURRENT_SCHEMA_VERSION,
+            "a database from before schema versions is upgraded to schema version {CURRENT_SCHEMA_VERSION}"
+        ),
+        Ok(()) if version != CURRENT_SCHEMA_VERSION => tracing::info!(
+            schema_version = CURRENT_SCHEMA_VERSION,
+            "the database is upgraded from schema version {version} to {CURRENT_SCHEMA_VERSION}: \
+             an older {COMMAND} does not open it any more"
+        ),
         Ok(()) => {
-            tracing::info!(
-                schema_version = CURRENT_SCHEMA_VERSION,
-                "a database from before schema versions is upgraded to schema version {CURRENT_SCHEMA_VERSION}"
-            );
-            Ok(true)
+            if no_id {
+                tracing::info!("the database had no installation ID: a new one is stored");
+            }
+            if no_files {
+                tracing::info!("the database had no table of attachments: a new one is made");
+            }
         }
         Err(e) if is_disk_full(&e) => {
             tracing::warn!(
-                "no space left on the disk: the database was not stamped with schema version \
-                 {CURRENT_SCHEMA_VERSION} and an installation ID, the server will retry later"
+                "no space left on the disk: the database was not brought to schema version \
+                 {CURRENT_SCHEMA_VERSION}, the server will retry later. Until then it takes no \
+                 files with messages"
             );
-            Ok(false)
+            return Ok(false);
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
     }
+    Ok(true)
 }
 
 /// Switches the database to WAL. False when the switch has to wait for disk
@@ -1751,6 +1817,19 @@ impl Storage {
 }
 
 impl Space {
+    /// Whether a file of `size` bytes can be stored and the threshold still
+    /// kept. It is written twice, to the write-ahead log and to the database
+    /// file, on top of what one message takes; the log needs its part on the
+    /// disk itself. True if the file system did not answer, as for a message.
+    pub fn has_room_for(&self, size: u64, min_free: u64) -> bool {
+        let (Some(usable), Some(disk)) = (self.usable, self.disk) else {
+            return true;
+        };
+        let twice = size.saturating_mul(2);
+        usable >= min_free.saturating_add(twice)
+            && disk >= WAL_HEADROOM.min(min_free / 2).saturating_add(twice)
+    }
+
     /// The threshold decision from three numbers: free on the disk, free inside
     /// the database file, the threshold.
     ///
@@ -1787,6 +1866,8 @@ pub struct NewMessage {
     /// is recognized whatever this says: the recipient may have been removed
     /// after the first attempt. Only a new message needs a known recipient.
     pub recipient_known: bool,
+    /// The file that comes with the message.
+    pub attachment: Option<NewAttachment>,
     /// Free-space threshold: below it new writes are rejected, repeats are recognized.
     pub storage: std::sync::Arc<Storage>,
 }
@@ -1889,7 +1970,8 @@ pub fn post(conn: &mut Connection, m: NewMessage) -> Result<PostOutcome, ApiErro
                 && recipient == m.recipient
                 && kind == m.kind
                 && reply_to == m.reply_to
-                && ack == m.ack;
+                && ack == m.ack
+                && same_attachment(&tx, id, m.attachment.as_ref())?;
             return if same {
                 Ok(PostOutcome::Repeat(id))
             } else {
@@ -1905,11 +1987,15 @@ pub fn post(conn: &mut Connection, m: NewMessage) -> Result<PostOutcome, ApiErro
     if let (Some(to), false) = (&m.recipient, m.recipient_known) {
         return Err(unknown_recipient(to));
     }
-    if m.storage.space(&tx)?.low {
+    let space = m.storage.space(&tx)?;
+    if space.low {
         return Err(ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "low space on the server disk: new messages are not accepted, reading still works",
         ));
+    }
+    if let Some(file) = &m.attachment {
+        attachments::check_room(&tx, &m.storage, &space, &m.sender, file)?;
     }
     let last = last_id_of(&tx, &m.chat)?;
     if let Some(reply_to) = m.reply_to {
@@ -1954,6 +2040,9 @@ pub fn post(conn: &mut Connection, m: NewMessage) -> Result<PostOutcome, ApiErro
          SET last_id = excluded.last_id, last_ts = excluded.last_ts, messages = messages + 1",
         params![m.chat, id, ts],
     )?;
+    if let Some(file) = &m.attachment {
+        attachments::insert(&tx, &m.chat, id, &ts, file)?;
+    }
     if let Some(ack) = m.ack {
         advance_cursor(&tx, &m.chat, &m.sender, ack)?;
     }
@@ -2007,6 +2096,8 @@ struct Row {
     size: i64,
     /// The full text, or the start of the text if it certainly will not fit on a page.
     text: String,
+    /// Its files (see `add_attachments`).
+    attachments: Vec<Attachment>,
 }
 
 // The start of a large message is taken by bytes: `substr` on text cuts the
@@ -2046,6 +2137,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         ts: r.get(7)?,
         size: r.get(8)?,
         text: text_prefix(r.get_ref(9)?)?,
+        attachments: Vec::new(),
     })
 }
 
@@ -2067,6 +2159,8 @@ struct MessageJson<'a> {
     size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    attachments: &'a [Attachment],
 }
 
 fn message_json(row: &Row, preview: bool) -> String {
@@ -2088,6 +2182,7 @@ fn message_json(row: &Row, preview: bool) -> String {
         truncated: preview,
         size: preview.then_some(row.size),
         url: preview.then(|| format!("/c/{}/messages/{}", row.chat, row.id)),
+        attachments: &row.attachments,
     };
     serde_json::to_string(&m).expect("the message serializes")
 }
@@ -2109,6 +2204,7 @@ fn message_text_block(row: &Row, preview: bool) -> String {
         ts: &row.ts,
         text: shown,
         full_size: preview.then_some(row.size),
+        attachments: &row.attachments,
     })
 }
 
@@ -2476,7 +2572,7 @@ fn read_new(conn: &mut Connection, q: &NewQuery, persist: bool) -> rusqlite::Res
             p
         }
     };
-    let rows: Vec<Row> = {
+    let mut rows: Vec<Row> = {
         let mut stmt = tx.prepare_cached(&format!(
             "SELECT {ROW_COLUMNS} FROM messages
              WHERE chat = ?1 AND id > ?2 AND sender <> ?3 AND (id > ?4 OR recipient IS ?3)
@@ -2494,6 +2590,7 @@ fn read_new(conn: &mut Connection, q: &NewQuery, persist: bool) -> rusqlite::Res
         )?
         .collect::<rusqlite::Result<_>>()?
     };
+    add_attachments(&tx, &mut rows)?;
     // The write may hit the full disk here rather than at INSERT: in WAL mode
     // pages go to the journal at commit. The open transaction will roll back.
     tx.commit()?;
@@ -2529,7 +2626,7 @@ pub fn history(
         return Err(ApiError::not_found(format!("chat '{chat}' does not exist")));
     }
     let fetch = (limit + 1) as i64;
-    let (rows, backward): (Vec<Row>, bool) = match bound {
+    let (mut rows, backward): (Vec<Row>, bool) = match bound {
         HistoryBound::After(after) => {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {ROW_COLUMNS} FROM messages
@@ -2561,6 +2658,7 @@ pub fn history(
             (rows, true)
         }
     };
+    add_attachments(conn, &mut rows)?;
     let mut filled = fill_page(&rows, limit, max_bytes, format);
     if backward {
         filled.items.reverse();
@@ -2588,7 +2686,7 @@ pub fn whole_message(
     id: i64,
     format: Format,
 ) -> Result<String, ApiError> {
-    let row = conn
+    let mut row = conn
         .query_row(
             "SELECT id, chat, sender, session_id, recipient, kind, reply_to, ts, size, body
              FROM messages WHERE chat = ?1 AND id = ?2",
@@ -2597,6 +2695,7 @@ pub fn whole_message(
         )
         .optional()?
         .ok_or_else(|| ApiError::not_found(format!("chat '{chat}' has no message {id}")))?;
+    add_attachments(conn, std::slice::from_mut(&mut row))?;
     Ok(render(&row, false, format))
 }
 
@@ -3612,13 +3711,14 @@ pub fn search(conn: &mut Connection, q: &SearchQuery) -> Result<SearchPage, ApiE
     })
 }
 
-/// Deletes the history and cursors of a chat in one transaction. A chat that
-/// never had a message but has read positions (a participant waited there,
+/// Deletes the history, the files and the cursors of a chat in one
+/// transaction. A chat that never had a message but has read positions (a participant waited there,
 /// see `fetch_new`) is deleted as well: 0 messages, and the positions go.
 /// `404` only when there is nothing of the chat at all.
 pub fn delete_chat(conn: &mut Connection, chat: &str) -> Result<usize, ApiError> {
     let tx = conn.transaction()?;
     let n = tx.execute("DELETE FROM messages WHERE chat = ?1", params![chat])?;
+    attachments::delete_of_chat(&tx, chat)?;
     let positions = tx.execute("DELETE FROM cursors WHERE chat = ?1", params![chat])?
         + tx.execute(
             "DELETE FROM temp.pending_cursors WHERE chat = ?1",
@@ -4649,6 +4749,8 @@ struct Contents {
     identity: Identity,
     messages: i64,
     chats: i64,
+    /// Files that are kept, without the ones that have expired.
+    attachments: i64,
 }
 
 /// Reads a whole database that `classify_initialized` accepted: it must pass
@@ -4677,10 +4779,21 @@ fn inspect(conn: &Connection) -> Result<Contents, String> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(failed)?;
+    let attachments = if has_attachments_table(conn).map_err(failed)? {
+        conn.query_row(
+            "SELECT COUNT(*) FROM attachments WHERE stored = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(failed)?
+    } else {
+        0
+    };
     Ok(Contents {
         identity,
         messages,
         chats,
+        attachments,
     })
 }
 
@@ -4702,14 +4815,19 @@ pub fn check_db(path: &Path, standalone: bool) -> Result<String, String> {
         identity,
         messages,
         chats,
+        attachments,
     } = inspect(&conn)?;
     let what = if standalone {
         format!("a standalone {PRODUCT} database file")
     } else {
         format!("a {PRODUCT} database")
     };
+    let files = match attachments {
+        0 => String::new(),
+        n => format!(", {n} attachments"),
+    };
     let mut line = format!(
-        "OK: {} is {what} (schema version {}, installation {}, {messages} messages in {chats} chats)",
+        "OK: {} is {what} (schema version {}, installation {}, {messages} messages in {chats} chats{files})",
         path.display(),
         identity.schema_version,
         identity.installation_id.as_deref().unwrap_or("none"),
@@ -4719,8 +4837,108 @@ pub fn check_db(path: &Path, standalone: bool) -> Result<String, String> {
             ". It is from before schema versions: the server stamps it with schema version \
              {CURRENT_SCHEMA_VERSION} and an installation ID on its first start"
         ));
+    } else if identity.schema_version < CURRENT_SCHEMA_VERSION {
+        line.push_str(&format!(". {}", upgrade_note(identity.schema_version)));
     }
     Ok(line)
+}
+
+/// What a start of this version does to a database of an earlier one.
+fn upgrade_note(version: i32) -> String {
+    format!(
+        "The server upgrades it from schema version {version} to {CURRENT_SCHEMA_VERSION} on its \
+         first start, and an older {COMMAND} does not open it after that: make a backup first"
+    )
+}
+
+/// What `wireroost check` says about the schema version of the database at
+/// `path`: something only when a start with this version would upgrade it or
+/// refuse it. Reads the version where SQLite keeps it, in the first page of
+/// the database, and opens no database, so it makes no side file and disturbs
+/// no server, also one of an earlier version that runs right now. `None` also
+/// when the file cannot be read or is not there yet.
+pub fn schema_remark(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = database_file(path);
+    // The write-ahead log has the newer first page, if it has one.
+    let header = match first_page_in_log(&with_suffix(&file, "-wal")) {
+        Ok(Some(header)) => header,
+        _ => {
+            let mut header = PAGE_START;
+            std::fs::File::open(&file)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .ok()?;
+            header
+        }
+    };
+    let word = |at: usize| i32::from_be_bytes([0, 1, 2, 3].map(|i| header[at + i]));
+    // `user_version` is at byte 60 and `application_id` at byte 68. A
+    // database without the mark is not looked into: `serve` says what it is.
+    if !header.starts_with(b"SQLite format 3\0") || word(68) != WIREROOST_APPLICATION_ID {
+        return None;
+    }
+    let version = word(60);
+    if version > CURRENT_SCHEMA_VERSION {
+        Some(Refusal::Newer(version).message(path))
+    } else if version < CURRENT_SCHEMA_VERSION {
+        Some(format!(
+            "the database {}: {}",
+            path.display(),
+            upgrade_note(version)
+        ))
+    } else {
+        None
+    }
+}
+
+/// Room for the start of a page: of the first page of a database, that is the
+/// header up to and with `application_id`.
+const PAGE_START: [u8; 72] = [0; 72];
+
+/// The start of the first page of a database as the last transaction in its
+/// write-ahead log left it; `None` when no transaction there wrote that page.
+///
+/// The log (<https://www.sqlite.org/fileformat2.html#the_write_ahead_log>) is
+/// a header of 32 bytes and then frames: 24 bytes that say which page it is,
+/// and the page. The frames of the log as it is now have the two salts of its
+/// header; the first one with others is left from before the log was begun
+/// anew. A frame counts once a frame that ends a transaction follows it. The
+/// checksums are not looked at: they matter after a power failure in the
+/// middle of a write, and this is a word for the operator, not a recovery.
+fn first_page_in_log(log: &Path) -> std::io::Result<Option<[u8; 72]>> {
+    use std::io::Read;
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    // An error on the way is the end of the log: a server may be writing it.
+    let mut log = std::io::BufReader::new(std::fs::File::open(log)?);
+    let mut header = [0u8; 32];
+    log.read_exact(&mut header)?;
+    let page_size = word(&header, 8);
+    if word(&header, 0) & !1 != 0x377f_0682 || !(512..=65536).contains(&page_size) {
+        return Ok(None);
+    }
+    let (mut written, mut committed) = (None, None);
+    let mut frame = [0u8; 24];
+    while log.read_exact(&mut frame).is_ok() && frame[8..16] == header[16..24] {
+        let mut left = i64::from(page_size);
+        if word(&frame, 0) == 1 {
+            let mut page = PAGE_START;
+            if log.read_exact(&mut page).is_err() {
+                break;
+            }
+            left -= page.len() as i64;
+            written = Some(page);
+        }
+        if log.seek_relative(left).is_err() {
+            break;
+        }
+        // The size of the database, only in the last frame of a transaction.
+        if word(&frame, 4) != 0 {
+            committed = written;
+        }
+    }
+    Ok(committed)
 }
 
 /// The two forms of a chat export.
@@ -4825,7 +5043,8 @@ fn export_part(conn: &Connection, export: &mut Export, out: &mut String) -> Resu
                 format!("chat '{}' was deleted during the export", export.chat),
             ));
         };
-        let row = read_row(r)?;
+        let mut row = read_row(r)?;
+        add_attachments(conn, std::slice::from_mut(&mut row))?;
         match export.format {
             ExportFormat::Jsonl => {
                 out.push_str(&message_json(&row, false));
@@ -4842,8 +5061,10 @@ fn export_part(conn: &Connection, export: &mut Export, out: &mut String) -> Resu
                     ts: &row.ts,
                     text: "",
                     full_size: None,
+                    attachments: &[],
                 });
                 text::markdown_message(out, &heading, &row.text);
+                text::markdown_attachments(out, &row.attachments);
             }
         }
         export.after = row.id;
@@ -4854,6 +5075,8 @@ fn export_part(conn: &Connection, export: &mut Export, out: &mut String) -> Resu
 
 #[cfg(test)]
 mod tests {
+    mod attachments;
+
     use super::*;
     use crate::names::{COMMAND, DEFAULT_DB};
     use std::sync::Arc;
@@ -4921,6 +5144,7 @@ mod tests {
                 idempotency_key: None,
                 ack: None,
                 recipient_known: true,
+                attachment: None,
                 storage: self.storage.clone(),
             }
         }
@@ -8913,7 +9137,7 @@ mod tests {
 
     #[test]
     fn a_database_of_a_newer_version_is_refused_and_left_as_it_is() {
-        for (version, more) in [(2, ""), (1000, ""), (2, "PRAGMA application_id = 7;")] {
+        for (version, more) in [(3, ""), (1000, ""), (3, "PRAGMA application_id = 7;")] {
             let mut db = populated();
             rollback_journal(&db);
             refused_unchanged(
@@ -8921,12 +9145,16 @@ mod tests {
                 &format!("PRAGMA user_version = {version}; {more}"),
                 &[
                     &format!("has schema version {version}, but this {COMMAND} "),
-                    &format!("{} supports schema version 1", env!("CARGO_PKG_VERSION")),
+                    &format!("{} supports schema version 2", env!("CARGO_PKG_VERSION")),
                     "upgrade",
                 ],
             );
         }
     }
+
+    /// Takes a test database back to schema version 1, as 0.3.3 left it.
+    /// `docs/deployment.md` gives the same statements for going back to it.
+    const TO_V1: &str = "DROP TABLE attachments; PRAGMA user_version = 1;";
 
     /// Takes the test database back to before schema versions.
     const PRE_D1: &str = "DROP TABLE meta; PRAGMA user_version = 0; PRAGMA application_id = 0;";
@@ -9119,7 +9347,7 @@ mod tests {
     fn a_refused_database_in_wal_mode_gets_and_loses_no_side_files() {
         // Closed cleanly in WAL mode: no side files, the file is the database.
         let cases = [
-            ("PRAGMA user_version = 2;", "has schema version 2"),
+            ("PRAGMA user_version = 3;", "has schema version 3"),
             (
                 "PRAGMA application_id = 305419896;",
                 "application_id 0x12345678",
@@ -9324,7 +9552,7 @@ mod tests {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .unwrap();
         newer
-            .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 2;")
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 3;")
             .unwrap();
         newer.close().unwrap();
         let wal = db.side_file("-wal").expect("the write is in the log");
@@ -9332,7 +9560,7 @@ mod tests {
         let sha = file_sha(&db.path());
         let failed =
             open_database(&db.path(), Synchronous::Normal, &no_fault).expect_err("refused");
-        assert!(failed.contains("schema version 2"), "{failed}");
+        assert!(failed.contains("schema version 3"), "{failed}");
         assert_eq!(file_sha(&db.path()), sha, "the file is unchanged");
         assert_eq!(db.side_file("-wal"), Some(wal), "the log is left as it was");
     }
@@ -9657,7 +9885,7 @@ mod tests {
                 "DROP TABLE meta; PRAGMA user_version = 0; \
                             PRAGMA application_id = 0; CREATE TABLE users (name TEXT);",
             ),
-            ("newer.db", "PRAGMA user_version = 2;"),
+            ("newer.db", "PRAGMA user_version = 3;"),
             ("ours.db", ""),
         ];
         for (name, before) in cases {
@@ -9719,8 +9947,8 @@ mod tests {
             ("ours.db", "", None),
             (
                 "newer.db",
-                "PRAGMA user_version = 2;",
-                Some("has schema version 2"),
+                "PRAGMA user_version = 3;",
+                Some("has schema version 3"),
             ),
             (
                 "foreign.db",
@@ -9773,7 +10001,7 @@ mod tests {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .unwrap();
         newer
-            .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 2;")
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 3;")
             .unwrap();
         newer.close().unwrap();
         let copy = db.dir.join("copied.db");
@@ -9781,7 +10009,7 @@ mod tests {
         std::fs::copy(db.dir.join("test.db-wal"), db.dir.join("copied.db-wal")).unwrap();
         let (main, log) = (file_sha(&copy), file_sha(&db.dir.join("copied.db-wal")));
         let failed = open_database(&copy, Synchronous::Normal, &no_fault).expect_err("refused");
-        assert!(failed.contains("has schema version 2"), "{failed}");
+        assert!(failed.contains("has schema version 3"), "{failed}");
         assert_eq!(file_sha(&copy), main, "the file is unchanged");
         assert_eq!(
             file_sha(&db.dir.join("copied.db-wal")),
@@ -10235,8 +10463,8 @@ mod tests {
         for (name, change, expected) in [
             (
                 "newer.db",
-                "PRAGMA user_version = 2;",
-                "has schema version 2",
+                "PRAGMA user_version = 3;",
+                "has schema version 3",
             ),
             (
                 "foreign.db",
@@ -10326,7 +10554,7 @@ mod tests {
         assert!(
             line.contains("(schema version 0, installation none, 3 messages in 2 chats)")
                 && line.contains(
-                    "stamps it with schema version 1 and an installation ID on its first start"
+                    "stamps it with schema version 2 and an installation ID on its first start"
                 ),
             "{line}"
         );
@@ -10349,7 +10577,7 @@ mod tests {
             conn.close().unwrap();
             path
         };
-        let newer = variant("newer.db", "PRAGMA user_version = 2;");
+        let newer = variant("newer.db", "PRAGMA user_version = 3;");
         let foreign = variant("foreign.db", "PRAGMA application_id = 305419896;");
         // Bytes changed inside: the pages of a large message.
         let corrupt = variant(
@@ -10372,7 +10600,7 @@ mod tests {
         .unwrap();
         let hot = crashed_copy(&db, "hot.db", "", CUT_OFF);
         for (path, expected) in [
-            (&newer, "has schema version 2"),
+            (&newer, "has schema version 3"),
             (&foreign, "is not a WireRoost database"),
             (&corrupt, ""),
             (&not_sqlite, "could not read the database"),
@@ -10643,9 +10871,10 @@ mod tests {
         conn.close().unwrap();
         let counts = ["0 messages in 0 chats", "3 messages in 2 chats"];
         for (name, from, change, version, has_id, count) in [
-            ("no-messages", &empty, "", 1, true, counts[0]),
+            ("no-messages", &empty, "", 2, true, counts[0]),
             ("no-messages-pre-d1", &empty, TO_PRE_D1, 0, false, counts[0]),
-            ("populated", &base, "", 1, true, counts[1]),
+            ("populated", &base, "", 2, true, counts[1]),
+            ("version-1", &base, TO_V1, 1, true, counts[1]),
             ("pre-d1", &base, TO_PRE_D1, 0, false, counts[1]),
             ("prototype", &base, TO_PROTOTYPE, 0, false, counts[1]),
             // Work a full disk put off: indexes, the statuses table, the ID.
@@ -10653,7 +10882,7 @@ mod tests {
                 "deferred",
                 &base,
                 "DROP TABLE statuses; DROP INDEX messages_requests; DELETE FROM meta;",
-                1,
+                2,
                 false,
                 counts[1],
             ),
@@ -10733,7 +10962,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE songs (title TEXT); INSERT INTO songs VALUES ('x');")
             .unwrap();
         conn.close().unwrap();
-        changed_copy(&base, &file("newer-in.db"), "PRAGMA user_version = 2;");
+        changed_copy(&base, &file("newer-in.db"), "PRAGMA user_version = 3;");
 
         let uninitialized = "is an uninitialized SQLite database: it has no tables";
         for (name, expected) in [
@@ -10742,7 +10971,7 @@ mod tests {
             ("vacuumed", uninitialized),
             ("dropped", uninitialized),
             ("foreign", "is not a WireRoost database"),
-            ("newer", "has schema version 2"),
+            ("newer", "has schema version 3"),
         ] {
             let source = file(&format!("{name}-in.db"));
             let before = tree(&db.dir);

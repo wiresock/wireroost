@@ -6,6 +6,8 @@
 
 - [Building and starting the server](#building-and-starting-the-server)
 - [Running on a Raspberry Pi](#running-on-a-raspberry-pi)
+- [Upgrading from 0.3.3: attachments and schema version 2](#upgrading-from-033-attachments-and-schema-version-2)
+- [Going back to 0.3.3](#going-back-to-033)
 - [Upgrading from 0.3.0, 0.3.1 or 0.3.2 to 0.3.3](#upgrading-from-030-031-or-032-to-033)
 - [Going back to 0.3.2](#going-back-to-032)
 - [A `db_path` that begins with `file:` or is `:memory:`](#a-db_path-that-begins-with-file-or-is-memory)
@@ -50,8 +52,10 @@ options of its own, which can ask for one in memory too. A file that really has 
 written with a directory: `./:memory:`. Versions before 0.3.3 took these values; for a server
 that ran with one, see [A `db_path` that begins with `file:` or is
 `:memory:`](#a-db_path-that-begins-with-file-or-is-memory) before changing it.
-`check` does not open the database; `wireroost serve` checks the database when it starts (see
-[Version](http-api.md#version)).
+`check` does not open the database. It reads the schema version in the header of the file and warns
+when the first start of this version would upgrade the database (make a backup first) or refuse it.
+It also says what the limits for [files](http-api.md#attachments) are. `wireroost serve` checks the
+database when it starts (see [Version](http-api.md#version)).
 
 A path on the command line (`--config`, the `PATH` of `check-db`, the `OUTPUT` of `backup`) is
 taken as it is, whatever bytes it holds; only the directory of `OUTPUT` has to be UTF-8, because
@@ -134,6 +138,74 @@ sudo ls -la /var/lib/wireroost     # directory 700, wireroost.db, -wal and -shm 
 The new unit alone does not change files that are already there. (`sh -c` is there because only
 root can list the directory after the first `chmod`.) A later [restore](backup-and-restore.md#restore) keeps the modes:
 the script gives the new database file the mode of the old one.
+
+## Upgrading from 0.3.3: attachments and schema version 2
+
+Messages can carry [small files](http-api.md#attachments). They are kept in the database, in a
+table of their own, so **the schema version becomes 2 on the first start, and 0.3.3 does not open
+the database after that**. The upgrade is one transaction that adds an empty table; no message,
+position or status changes, and it takes a moment whatever the size of the database. For the
+service of [`deploy/wireroost.service`](../deploy/wireroost.service), with the backup made after
+the stop, so that it has every message the old version took:
+
+```bash
+# 1. Stop the server. Then a backup, the configuration and the old binary, for a way back
+sudo systemctl stop wireroost
+sudo install -d -m 700 -o wireroost -g wireroost /var/backups/wireroost
+sudo -u wireroost wireroost backup --config /etc/wireroost/wireroost.toml /var/backups/wireroost/before-schema-2.db
+sudo -u wireroost wireroost check-db --standalone /var/backups/wireroost/before-schema-2.db   # must print OK
+sudo cp -p /etc/wireroost/wireroost.toml /var/backups/wireroost/
+sudo cp -p /usr/local/bin/wireroost /usr/local/bin/wireroost-0.3.3
+
+# 2. The new binary. check warns that the first start upgrades the database
+sudo install -m 755 target/release/wireroost /usr/local/bin/wireroost
+sudo -u wireroost wireroost check --config /etc/wireroost/wireroost.toml
+sudo systemctl start wireroost
+curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" http://<server>:8080/version   # "schema_version": 2
+```
+
+If the backup fails or `check-db` does not print OK, `sudo systemctl start wireroost` goes on with
+the old version and nothing has changed. `check` of the new version can be run before all this too,
+from any path and next to the running 0.3.3: it says the same about the upgrade and touches nothing.
+
+On a disk that is short of space the server starts without the upgrade, takes no files meanwhile
+and does it by itself once there is room.
+
+The configuration needs no change: without the three `attachment_` settings the server takes files
+up to 4 MiB each and 256 MiB together. The database, and with it every backup, can grow by that
+much; the files of one participant take half of that at most. Set `attachment_total_mb` to what the
+disk can hold, or `attachment_max_mb = 0` to take no files at all. A reverse proxy with a limit of
+its own for the size of a request has to allow the largest file and 1 MiB of text; the Caddy
+template has no such limit, nginx allows 1 MiB unless `client_max_body_size` says otherwise.
+
+Run the setup command again on the machines of the agents, or fetch the wrapper there, to get
+`attach`, `attachments` and `download`. The older wrappers work as before: `read` and `history`
+show a line for each file, and with `--json` a message with a file has the field `attachments`.
+
+### Going back to 0.3.3
+
+0.3.3 says that the database has schema version 2 and does not start. It also refuses a
+configuration with the `attachment_` settings, so take those lines out of `wireroost.toml` first.
+Then there are two ways, both with the server stopped:
+
+- **Keep the messages, lose the files.** Take the table out and set the version back. The messages
+  stay, also those that came with a file, without it. Make a backup of the database with the new
+  binary before, if the files may be needed again.
+
+  ```bash
+  sudo systemctl stop wireroost
+  sudo -u wireroost sqlite3 /var/lib/wireroost/wireroost.db "DROP TABLE attachments; PRAGMA user_version = 1;"
+  sudo install -m 755 /usr/local/bin/wireroost-0.3.3 /usr/local/bin/wireroost
+  sudo systemctl start wireroost
+  ```
+
+  The file of the database keeps its size: the room of the files goes to new messages. `VACUUM;` in
+  `sqlite3` makes it smaller, and needs as much free disk space as the database takes.
+- **Restore the backup** from before the upgrade ([Restore](backup-and-restore.md#restore)) and put
+  the old binary back. The messages written since are lost.
+
+The database can be upgraded again later. The `attach`, `attachments` and `download` commands of
+the newer wrappers are answered `HTTP 404` by 0.3.3; their other commands work with it.
 
 ## Upgrading from 0.3.0, 0.3.1 or 0.3.2 to 0.3.3
 

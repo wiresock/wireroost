@@ -102,11 +102,17 @@ button.badge:hover { text-decoration: underline; }
 .msg pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
 .msg pre.folded { max-height: 9.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
 .msg .tools { display: flex; gap: 12px; margin-top: 6px; font-size: 12px; }
+.msg .file { margin-top: 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.msg .file .name { font-size: 13px; font-weight: 600; }
+.msg .file button.name { text-align: left; overflow-wrap: anywhere; }
+.msg .file code { font: 11px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+.msg .file .failed { color: var(--bad); }
 #composer { border-top: 1px solid var(--line); padding: 8px 14px; background: var(--panel); }
 #composer .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
 #composer textarea { width: 100%; min-height: 64px; resize: vertical; }
 #composer label { color: var(--muted); font-size: 12px; }
 #reply-chip { display: none; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; }
+#file-chip { display: none; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; overflow-wrap: anywhere; }
 #send-error { color: var(--bad); font-size: 12px; }
 .agent { padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .agent .name { font-weight: 600; overflow-wrap: anywhere; }
@@ -282,7 +288,11 @@ body[data-pane="participants"] #participants-view { display: flex; }
         <span id="send-error" role="alert"></span>
       </div>
       <textarea id="text" placeholder="Message. Ctrl+Enter sends." aria-label="Message text"></textarea>
-      <div class="row" style="margin: 6px 0 0"><button type="submit" class="primary">Send</button></div>
+      <div class="row" style="margin: 6px 0 0"><button type="submit" class="primary">Send</button>
+        <button type="button" id="attach" hidden>Attach a file</button>
+        <input type="file" id="attach-input" aria-label="The file to attach" hidden>
+        <span id="file-chip"><span id="file-label"></span><button type="button" class="link" id="file-clear" aria-label="Remove the file">×</button></span>
+      </div>
     </form>
   </section>
   <section id="requests-view">
@@ -636,6 +646,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
     $("copy-link").hidden = true;
     $("composer").hidden = true;
     $("delete-chat").hidden = true;
+    fileLimit = 0;
     showReaders(null);
     onlyToMe(false);
     clearRequests();
@@ -802,6 +813,10 @@ body[data-pane="participants"] #participants-view { display: flex; }
     $("chats-more").textContent = data.has_more
       ? "Only the " + data.chats.length + " most recently used chats are listed. Open an older one by its name." : "";
     markActive();
+    // The largest file the server takes, in MiB: with none (or a server that
+    // does not say) there is nothing to attach a file with.
+    fileLimit = data.storage && data.storage.attachment_max_mb || 0;
+    $("attach").hidden = !fileLimit;
     var banner = $("banner");
     if (data.storage && data.storage.low) {
       var st = data.storage, inside = st.reusable_mb || 0;
@@ -925,14 +940,17 @@ body[data-pane="participants"] #participants-view { display: flex; }
       // pending: the check of the anchor against the chat, from the opening
       // of the chat until a verdict: the anchor, the reply and the version
       // the draft had when the check began.
-      d = { text: "", to: "", kind: "message", replyTo: null, sendKey: null, error: "", version: 0, gone: null, anchor: null, pending: null };
+      // file: the file the message will carry, with its name, its size and,
+      // once it was read, its bytes (see chooseFile); null without one.
+      // sending: the key of a send with a file that has no answer yet.
+      d = { text: "", to: "", kind: "message", replyTo: null, sendKey: null, error: "", version: 0, gone: null, anchor: null, pending: null, file: null, sending: null };
       drafts.set(name, d);
     }
     return d;
   }
   // A change of what is sent: the next send is a new message with a new
-  // Idempotency-Key. Reusing the key with another text, recipient, type or
-  // reference would only get "already used with different content".
+  // Idempotency-Key. Reusing the key with another text, recipient, type,
+  // reference or file would only get "already used with different content".
   function edited(d) { d.sendKey = null; d.version++; }
   // Takes into the draft of the open chat what the composer on the screen
   // holds, in case it changed without an input or change event.
@@ -980,6 +998,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
     $("kind").value = d.kind;
     $("reply-chip").style.display = d.replyTo ? "inline-flex" : "none";
     $("reply-label").textContent = d.replyTo ? "reply to #" + d.replyTo : "";
+    showFile();
     say($("send-error"), d.error);
   }
   // The recipient of the open chat's draft, as the user chose it: in the 'To'
@@ -1003,6 +1022,158 @@ body[data-pane="participants"] #participants-view { display: flex; }
   }
   $("reply-clear").addEventListener("click", function () { setReply(null); });
 
+  // ---- files -----------------------------------------------------------------------
+  var MIB = 1024 * 1024;
+  var fileLimit = 0;           // the largest file the server takes, in MiB (see renderChats)
+  function sizeText(bytes) {
+    if (bytes < 1024) return bytes + (bytes === 1 ? " byte" : " bytes");
+    return bytes < MIB ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / MIB).toFixed(1) + " MiB";
+  }
+  // The file of the open chat's draft, next to the buttons.
+  function showFile() {
+    var d = draft(current), f = d.file;
+    $("file-chip").style.display = f ? "inline-flex" : "none";
+    $("file-label").textContent = f ? (d.sending && d.sending === d.sendKey ? "Sending " : "") + f.name + " (" + sizeText(f.size) + ")" : "";
+  }
+  // Takes a file into the draft of the open chat. Its bytes are read at once:
+  // what is sent, and sent again when an answer was lost, is the file as it
+  // was when it was chosen, whatever happens to it on the disk.
+  function chooseFile(file) {
+    var name = current, d = draft(name);
+    if (!file.size) { setError(name, "Not attached: " + file.name + " is empty, or is not a file."); return; }
+    if (file.size > fileLimit * MIB) {
+      setError(name, "Not attached: " + file.name + " has " + sizeText(file.size) + ", and this server takes files up to " + fileLimit + " MiB. Put it elsewhere and send a link.");
+      return;
+    }
+    // A name that is not well-formed text cannot go into an address.
+    var fileName = new TextDecoder().decode(new TextEncoder().encode(file.name));
+    var chosen = { name: fileName, size: file.size, bytes: null }, reader = new FileReader();
+    keepDraft();
+    d.file = chosen; edited(d);
+    setError(name, d.gone ? goneText(d.gone) : "");
+    if (name === current) showFile();
+    reader.onload = function () { chosen.bytes = new Uint8Array(reader.result); };
+    reader.onerror = function () {
+      if (drafts.get(name) !== d || d.file !== chosen) return;
+      d.file = null; edited(d);
+      setError(name, "Not attached: " + chosen.name + " could not be read.");
+      if (name === current) showFile();
+    };
+    reader.readAsArrayBuffer(file);
+  }
+  $("attach").addEventListener("click", function () { $("attach-input").click(); });
+  $("attach-input").addEventListener("change", function () {
+    var file = $("attach-input").files[0];
+    if (file && current) chooseFile(file);
+    // The same file can be chosen again: that is a change only from nothing.
+    $("attach-input").value = "";
+  });
+  $("file-clear").addEventListener("click", function () {
+    if (!current) return;
+    keepDraft();
+    var d = draft(current);
+    if (d.file) { d.file = null; edited(d); }
+    showFile();
+    $("attach").focus();
+  });
+  // A file of a message: its name, which saves it, its size and its SHA-256.
+  // Its sender chose the name and the content, so the name is only ever text
+  // and the content is only ever saved: the page shows nothing of it. The
+  // bytes come through api() like everything else, because a link on its own
+  // has no token to send. The browser saves what the server calls an attachment.
+  function fileNode(f) {
+    var box = el("div", "file");
+    var about = [el("span", null, " " + sizeText(f.size) + " · SHA-256 "), el("code", null, f.sha256)];
+    about[0].title = f.size + " bytes";
+    if (f.expired) {
+      box.appendChild(el("span", "name", f.name));
+      about.push(el("span", null, " · no longer on the server"));
+      about.forEach(function (part) { box.appendChild(part); });
+      return box;
+    }
+    // A button and not a link: a link with an address can be opened past the
+    // check below, with the middle button, in a new tab or by "Save link as",
+    // and the cookie of the session would let it.
+    var link = el("button", "link name", f.name), note = el("span"), busy = false;
+    link.type = "button";
+    link.title = "Save this file. It comes from another participant: do not open one that you do not expect.";
+    note.setAttribute("role", "status");
+    link.addEventListener("click", function () {
+      if (busy) return;
+      busy = true;
+      note.className = ""; note.textContent = " · downloading...";
+      var s = session;
+      api(f.url, { download: true }).then(function (r) {
+        if (!r.ok) return errorText(r).then(function (t) { throw new Error(t); });
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        if (s !== session) return;
+        if (sha256(bytes) !== f.sha256) throw new Error("the file came damaged and is not saved: its SHA-256 is not the one shown here");
+        save(bytes, f.name);
+        note.textContent = "";
+      }).catch(function (e) {
+        note.className = "failed"; note.textContent = " · Could not download: " + e.message;
+      }).then(function () { busy = false; });
+    });
+    box.appendChild(link);
+    about.concat(note).forEach(function (part) { box.appendChild(part); });
+    return box;
+  }
+  // The SHA-256 of bytes, in hexadecimal digits. crypto.subtle has one too, but
+  // browsers give it only to pages that came over HTTPS or from the machine
+  // itself, and this page mostly comes over plain HTTP.
+  var SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+  function sha256(buffer) {
+    var bytes = new Uint8Array(buffer), n = bytes.length, whole = n - n % 64;
+    // What is left after the whole blocks, a bit that ends it, and the length in bits.
+    var tail = new Uint8Array(n - whole < 56 ? 64 : 128), end = new DataView(tail.buffer);
+    tail.set(bytes.subarray(whole));
+    tail[n - whole] = 0x80;
+    end.setUint32(tail.length - 8, Math.floor(n / 0x20000000));
+    end.setUint32(tail.length - 4, (n % 0x20000000) * 8);
+    var h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    var w = new Uint32Array(64);
+    function blocks(data) {
+      for (var at = 0; at < data.length; at += 64) {
+        for (var i = 0, p = at; i < 16; i++, p += 4) w[i] = data[p] << 24 | data[p + 1] << 16 | data[p + 2] << 8 | data[p + 3];
+        for (; i < 64; i++) {
+          var x = w[i - 15], y = w[i - 2];
+          w[i] = w[i - 16] + w[i - 7] + ((x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3)
+            + ((y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10);
+        }
+        var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+        for (i = 0; i < 64; i++) {
+          var one = k + ((e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7)) + (e & f ^ ~e & g) + SHA256_K[i] + w[i] | 0;
+          var two = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + (a & b ^ a & c ^ b & c) | 0;
+          k = g; g = f; f = e; e = d + one | 0; d = c; c = b; b = a; a = one + two | 0;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+      }
+    }
+    blocks(bytes.subarray(0, whole));
+    blocks(tail);
+    return Array.from(h, function (x) { return ("0000000" + x.toString(16)).slice(-8); }).join("");
+  }
+  // Has the browser save these bytes under this name. The link to them is
+  // never in the page, and is given up once the browser has taken it.
+  function save(bytes, name) {
+    var url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    var a = el("a");
+    a.href = url; a.download = name;
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+  }
+
   function messageNode(m) {
     var box = el("article", "msg" + (m.from === me ? " mine" : ""));
     box.dataset.id = m.id;
@@ -1024,6 +1195,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
     box.appendChild(head);
     var pre = el("pre", null, m.text);
     box.appendChild(pre);
+    (m.attachments || []).forEach(function (f) { box.appendChild(fileNode(f)); });
     var tools = el("div", "tools");
     var long = m.text.length > 1500 || m.text.split("\n").length > 12;
     if (m.truncated) {
@@ -1376,7 +1548,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
     jump = null;
     gen++;
     drafts.delete(name);
-    if (note && old && (old.text.trim() || old.replyTo)) draft(name).error = note;
+    if (note && old && (old.text.trim() || old.replyTo || old.file)) draft(name).error = note;
     resetFeed(message);
     showDraft();
   }
@@ -1478,10 +1650,22 @@ body[data-pane="participants"] #participants-view { display: flex; }
     if (!current) return;
     keepDraft();
     var name = current, d = draft(name);
-    var text = d.text;
-    if (!text.trim()) return;
+    var text = d.text, file = d.file;
+    if (!text.trim() && !file) return;
     if (d.gone) { setError(name, goneText(d.gone)); return; }
-    var q = [];
+    if (file && !file.bytes) { setError(name, "Not sent yet: the file is still being read. Try again in a moment."); return; }
+    var q = [], path = "/c/" + name, body = text, size = text.length, type = "text/plain; charset=utf-8";
+    if (file) {
+      // The text of the message and the file after it, with the length of the
+      // text in the address. Without a text the message names the file.
+      var words = new TextEncoder().encode(text.trim() ? text : "");
+      body = new Uint8Array(words.length + file.size);
+      body.set(words); body.set(file.bytes, words.length);
+      size = body.length; type = "application/octet-stream";
+      path += "/attachments";
+      q.push("name=" + encodeURIComponent(file.name));
+      if (words.length) q.push("text_bytes=" + words.length);
+    }
     if (d.to) q.push("to=" + encodeURIComponent(d.to));
     if (d.kind !== "message") q.push("type=" + d.kind);
     if (d.replyTo) q.push("reply_to=" + d.replyTo);
@@ -1490,15 +1674,22 @@ body[data-pane="participants"] #participants-view { display: flex; }
     var key = d.sendKey, version = d.version, s = session;
     var unchanged = function () { return drafts.get(name) === d && d.version === version; };
     setError(name, "");
-    api("/c/" + name + (q.length ? "?" + q.join("&") : ""), {
+    if (file) { d.sending = key; showFile(); }
+    var ended = function () {
+      if (d.sending === key) d.sending = null;
+      if (drafts.get(name) === d && name === current) showFile();
+    };
+    api(path + (q.length ? "?" + q.join("&") : ""), {
       method: "POST",
-      headers: { "Content-Type": "text/plain; charset=utf-8", "Idempotency-Key": key },
-      body: text,
+      headers: { "Content-Type": type, "Idempotency-Key": key },
+      body: body,
       // A long text takes longer to send over a slow line: up to two minutes
-      // more for the longest one the server takes.
-      limit: REQUEST_MS + Math.round(text.length / 8)
+      // more for the longest one the server takes. A file has a second more
+      // for every 64 KiB.
+      limit: REQUEST_MS + Math.round(size / (file ? 64 : 8))
     }).then(function (r) {
       if (s !== session) return;
+      ended();
       // A failure speaks only for a draft that has not moved on since: a later
       // edit or a later send that went through has the say on the error line.
       if (!r.ok) {
@@ -1512,7 +1703,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
       // cleared it and nothing was changed since.
       var cleared = unchanged();
       if (cleared) {
-        d.text = ""; d.replyTo = null; d.version++;
+        d.text = ""; d.replyTo = null; d.file = null; d.version++;
         d.error = d.gone ? goneText(d.gone) : "";
         if (name === current) showDraft();
       }
@@ -1528,6 +1719,7 @@ body[data-pane="participants"] #participants-view { display: flex; }
         }
       });
     }, function () {
+      if (s === session) ended();
       // A removed recipient keeps its own message on the error line.
       if (s !== session || !unchanged() || d.gone) return;
       setError(name, d.sendKey === key

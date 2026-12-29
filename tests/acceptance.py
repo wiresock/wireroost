@@ -886,9 +886,9 @@ def e_status(srv):
     assert lab_now["last_seen"] is None, lab_now                                    # the last request is not
 
 
-@scenario("GET /version: product, server version, schema version 1, an installation ID that stays across a restart "
+@scenario("GET /version: product, server version, schema version 2, an installation ID that stays across a restart "
           "and the capabilities, for a participant and the owner, 401 without a token; the live database has "
-          "user_version 1 and application_id 0x57525354; a database of a newer schema version and a foreign "
+          "user_version 2 and application_id 0x57525354; a database of a newer schema version and a foreign "
           "SQLite database (one with a messages table of another shape included) stop wireroost serve with exit "
           "code 1 and stay unchanged, in WAL mode too: no -wal or -shm file is made, a log left by a crash is "
           "kept as it is (SQLite may make its -shm index to read it), and a hot rollback journal is refused and "
@@ -898,7 +898,7 @@ def e_version(srv):
     status, mine = lab.json("GET", "/version")
     assert status == 200, (status, mine)
     assert set(mine) == {"product", "version", "schema_version", "installation_id", "capabilities"}, mine
-    assert mine["product"] == "WireRoost" and mine["schema_version"] == 1, mine
+    assert mine["product"] == "WireRoost" and mine["schema_version"] == 2, mine
     assert re.fullmatch(r"\d+\.\d+\.\d+", mine["version"]), mine
     p = subprocess.run(srv.runner + [srv.binary, "version"], stdout=subprocess.PIPE, text=True, timeout=30)
     assert p.stdout == f"wireroost {mine['version']}\n", (p.stdout, mine)
@@ -925,7 +925,7 @@ def e_version(srv):
         stored = con.execute("SELECT value FROM meta WHERE key = 'installation_id'").fetchone()[0]
     finally:
         con.close()
-    assert marks == (1, 0x57525354), marks
+    assert marks == (2, 0x57525354), marks
     assert stored == mine["installation_id"], (stored, mine)
     srv.restart()
     status, again = lab.json("GET", "/version")
@@ -952,10 +952,10 @@ def e_version(srv):
         assert not [n for n in os.listdir(work) if n.startswith(name + "-")], os.listdir(work)  # no -wal or -shm
         return p, path
 
-    p, path = serve_on("newer.db", "CREATE TABLE messages (id INTEGER PRIMARY KEY); PRAGMA user_version = 2;")
+    p, path = serve_on("newer.db", "CREATE TABLE messages (id INTEGER PRIMARY KEY); PRAGMA user_version = 3;")
     assert p.returncode == 1, (p.returncode, p.stderr)
-    assert p.stderr.startswith(f"wireroost: the database {path} has schema version 2, but this wireroost "
-                               f"{mine['version']} supports schema version 1: upgrade wireroost"), p.stderr
+    assert p.stderr.startswith(f"wireroost: the database {path} has schema version 3, but this wireroost "
+                               f"{mine['version']} supports schema version 2: upgrade wireroost"), p.stderr
     p, path = serve_on("foreign.db", "CREATE TABLE users (name TEXT); INSERT INTO users VALUES ('a');")
     assert p.returncode == 1, (p.returncode, p.stderr)
     assert p.stderr.startswith(f"wireroost: the database {path} is not a WireRoost database"), p.stderr
@@ -966,8 +966,8 @@ def e_version(srv):
     assert p.returncode == 1 and "the table messages has no column chat" in p.stderr, (p.returncode, p.stderr)
     # The same in WAL mode, closed cleanly: still no -wal or -shm file is made.
     p, path = serve_on("newer-wal.db", "PRAGMA journal_mode = WAL; CREATE TABLE messages (id INTEGER PRIMARY KEY); "
-                                       "PRAGMA user_version = 2;")
-    assert p.returncode == 1 and "has schema version 2" in p.stderr, (p.returncode, p.stderr)
+                                       "PRAGMA user_version = 3;")
+    assert p.returncode == 1 and "has schema version 3" in p.stderr, (p.returncode, p.stderr)
     p, path = serve_on("foreign-wal.db", "PRAGMA journal_mode = WAL; CREATE TABLE users (name TEXT);")
     assert p.returncode == 1 and "such as the table users" in p.stderr, (p.returncode, p.stderr)
 
@@ -977,7 +977,7 @@ def e_version(srv):
     con = sqlite3.connect(live, isolation_level=None)
     con.executescript("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE messages (id INTEGER PRIMARY KEY);")
     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    con.execute("PRAGMA user_version = 2")
+    con.execute("PRAGMA user_version = 3")
     hot = os.path.join(work, "hot.db")
     for suffix in ("", "-wal", "-shm"):
         shutil.copyfile(live + suffix, hot + suffix)
@@ -993,7 +993,7 @@ def e_version(srv):
         f.write(text)
     p = subprocess.run(srv.runner + [srv.binary, "serve", "--config", cfg], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=30)
-    assert p.returncode == 1 and "has schema version 2" in p.stderr, (p.returncode, p.stderr)
+    assert p.returncode == 1 and "has schema version 3" in p.stderr, (p.returncode, p.stderr)
     assert (digest(hot), digest(hot + "-wal")) == before, "the file and its log are unchanged"
     assert os.path.exists(hot + "-shm") and not os.path.exists(hot + "-journal")
 
@@ -1013,7 +1013,7 @@ def e_version(srv):
 
     # The same log without its shared-memory index: SQLite may make the index to read the log; the
     # database file and the log stay as they were.
-    left = refuse_copy("no-shm.db", {"": hot, "-wal": hot + "-wal"}, "has schema version 2")
+    left = refuse_copy("no-shm.db", {"": hot, "-wal": hot + "-wal"}, "has schema version 3")
     assert left in (["", "-wal"], ["", "-shm", "-wal"]), left
 
     # A rollback journal left by a crash in the middle of a transaction whose pages are already in
@@ -1088,7 +1088,7 @@ def e_backup_export(srv):
     assert status == 200, (status, raw[:300])
     assert got["content-type"] == "application/x-sqlite3" and got["cache-control"] == "no-store", got
     assert int(got["content-length"]) == len(raw) and raw.startswith(b"SQLite format 3\x00"), got
-    assert got["x-wireroost-schema-version"] == "1" and got["x-wireroost-installation-id"] == install, got
+    assert got["x-wireroost-schema-version"] == "2" and got["x-wireroost-installation-id"] == install, got
     name = re.fullmatch(r'attachment; filename="(wireroost-([0-9a-f]{8})-\d{8}T\d{6}Z\.db)"', got["content-disposition"])
     assert name and name.group(2) == install[:8], got
     assert leftovers(srv.dir) == [], os.listdir(srv.dir)
@@ -1100,12 +1100,12 @@ def e_backup_export(srv):
 
     # wireroost check-db on the copy, both ways, and on a damaged copy.
     p = cli(srv, "check-db", saved)
-    assert p.returncode == 0 and p.stdout == (f"OK: {saved} is a WireRoost database (schema version 1, installation "
+    assert p.returncode == 0 and p.stdout == (f"OK: {saved} is a WireRoost database (schema version 2, installation "
                                               f"{install}, ") + p.stdout.split(", ", 2)[2], (p.returncode, p.stdout, p.stderr)
     assert re.search(r", \d+ messages in \d+ chats\)\n$", p.stdout), p.stdout
     p = cli(srv, "check-db", "--standalone", saved)
     assert p.returncode == 0 and p.stdout.startswith(f"OK: {saved} is a standalone WireRoost database file (schema "
-                                                     f"version 1, installation {install}, "), (p.stdout, p.stderr)
+                                                     f"version 2, installation {install}, "), (p.stdout, p.stderr)
     counted = lambda out: re.search(r", (\d+) messages in", out).group(1)
     in_backup = counted(p.stdout)
     # The same backup with a stale -wal next to it that holds one more message: the live check reads
@@ -1188,7 +1188,7 @@ def e_backup_export(srv):
         p = cli(srv, "backup", out, "--config", srv.cfg_path)
         assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
         size = os.path.getsize(out)
-        assert p.stdout == f"Backup written to {out} ({size} bytes, schema version 1, installation {install})\n", p.stdout
+        assert p.stdout == f"Backup written to {out} ({size} bytes, schema version 2, installation {install})\n", p.stdout
         assert os.stat(out).st_mode & 0o777 == 0o600, oct(os.stat(out).st_mode)
         digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
         p = cli(srv, "backup", "--config", srv.cfg_path, out)
@@ -1595,6 +1595,392 @@ def restore_scripts(srv, top):
                 is_original()
                 seen.add("locked")
     assert seen == {"old", "new", "locked"}, seen
+
+
+# --------------------------------------------------------------------------
+# Files of messages (attachments)
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def attach(client, chat, name, data, text=None, key=None, **params):
+    """POST /c/{chat}/attachments: the text of the message, if there is one, and the file after it."""
+    params = {"name": name, **params}
+    if text is not None:
+        params["text_bytes"] = len(text.encode("utf-8"))
+        data = text.encode("utf-8") + data
+    headers = {"Content-Type": "application/octet-stream", **({"Idempotency-Key": key} if key else {})}
+    return client.json("POST", f"/c/{chat}/attachments?" + urllib.parse.urlencode(params), data, headers)
+
+
+def files_of(client, chat, **params):
+    status, data = client.json("GET", f"/c/{chat}/attachments" + ("?" + urllib.parse.urlencode(params) if params else ""))
+    assert status == 200, (status, data)
+    return data["attachments"]
+
+
+class OwnServer:
+    """A server of its own for a scenario about settings: its directory is inside that of the tests."""
+
+    def __init__(self, srv, name, **config):
+        work = os.path.join(srv.dir, name)
+        os.makedirs(work, exist_ok=True)
+        self.server = Server(srv.binary, srv.runner, work)
+        self.server.write_config(**config)
+
+    def __enter__(self):
+        self.server.start()
+        return self.server
+
+    def __exit__(self, *_):
+        self.server.stop()
+
+
+# The page of a stranger: whatever the browser is told about it, it must be saved and not shown.
+HOSTILE = b"<!doctype html><script>alert(document.domain)</script>\x00\xff\xfe\r\n"
+
+
+@scenario("Attachments: a participant sends a file with a message and without a text of its own, the others see it in "
+          "/new, the history, the plain text and the list of the chat with its size and SHA-256 and download the "
+          "same bytes; a download is an attachment of a neutral type under a safe name, with nosniff and a policy "
+          "that allows nothing, whatever name and content were sent; a repeat with the same Idempotency-Key stores "
+          "nothing, another file under it is a conflict; exports name the file, its size and its SHA-256")
+def e_attachments(srv):
+    chat = "at-main"
+    alice, builder, lab = srv.client("alice"), srv.client("win/builder"), srv.client("lab/tester")
+    assert "attachments" in lab.json("GET", "/version")[1]["capabilities"]
+    assert alice.json("GET", "/chats")[1]["storage"]["attachment_max_mb"] == 4
+    data = bytes(range(256)) * 3000 + b"the end\r\n"                    # every byte, in more than one part of a download
+    status, sent = attach(builder, chat, "логи сборки.zip", data, text="The logs\nof the build", key="at-1",
+                          to="lab/tester", type="result")
+    assert status == 201 and set(sent) == {"id", "attachment"}, (status, sent)
+    file = sent["attachment"]
+    assert file == {"id": file["id"], "name": "логи сборки.zip", "size": len(data), "sha256": sha256(data),
+                    "url": f"/c/{chat}/attachments/{file['id']}"}, file
+    # The same send again is the same message; another file, name or text with its key is a conflict.
+    again = lambda name="логи сборки.zip", body=data, text="The logs\nof the build": attach(
+        builder, chat, name, body, text=text, key="at-1", to="lab/tester", type="result")
+    assert again() == (200, sent), again()
+    for other in (again(name="another.zip"), again(body=data[:-1]), again(text="another text")):
+        assert other[0] == 409 and "Idempotency-Key" in other[1]["error"], other
+    status, bare = attach(builder, chat, "../../etc/.profile", HOSTILE)
+    assert status == 201 and bare["attachment"]["name"] == "_profile", (status, bare)
+    plain = builder.send(chat, "a message without a file")
+
+    # Where the others see them.
+    got = lab.new(chat)["messages"]
+    assert [m["id"] for m in got] == [sent["id"], bare["id"], plain], got
+    assert [m.get("attachments") for m in got] == [[file], [bare["attachment"]], None], got
+    assert (got[0]["text"], got[0]["to"], got[0]["type"]) == ("The logs\nof the build", "lab/tester", "result"), got[0]
+    assert got[1]["text"] == "Attached: _profile", got[1]
+    assert alice.history(chat)[1]["messages"] == got
+    text = lab.text("GET", f"/c/{chat}?format=text")
+    assert text_ids(text) == [sent["id"], bare["id"], plain], text
+    assert (f'  of the build\n[attachment {file["id"]}: {len(data)} bytes, sha256={sha256(data)}, name="логи сборки.zip". '
+            f'To save it: download {chat} {file["id"]}]\n') in text, text
+    listed = files_of(lab, chat)
+    assert [(f["id"], f["message"], f["from"]) for f in listed] == [
+        (bare["attachment"]["id"], bare["id"], "win/builder"), (file["id"], sent["id"], "win/builder")], listed
+    assert {k: listed[1][k] for k in file} == file and TIME.fullmatch(listed[1]["ts"]), listed
+    status, page = lab.json("GET", f"/c/{chat}/attachments?limit=1")
+    assert status == 200 and page["has_more"] is True and page["attachments"] == listed[:1], page
+    assert files_of(lab, chat, before=listed[0]["id"]) == listed[1:]
+    assert lab.text("GET", f"/c/{chat}/attachments?limit=1&format=text") == (
+        f'attachment={listed[0]["id"]} message=#{bare["id"]} from=win/builder ts={listed[0]["ts"]} size={len(HOSTILE)} '
+        f'sha256={sha256(HOSTILE)} name="_profile"\n[There are older attachments: attachments {chat} --before {listed[0]["id"]}]\n')
+
+    # The downloads.
+    for who in (alice, builder, lab):
+        status, headers, raw = who.full("GET", file["url"])
+        assert status == 200 and raw == data, (status, len(raw))
+    encoded = urllib.parse.quote("логи сборки.zip", safe="")
+    assert headers["content-disposition"] == f"attachment; filename=\"____ ______.zip\"; filename*=UTF-8''{encoded}", headers
+    status, hostile, raw = lab.full("GET", bare["attachment"]["url"])
+    assert status == 200 and raw == HOSTILE, (status, raw)
+    assert hostile["content-disposition"] == "attachment; filename=\"_profile\"; filename*=UTF-8''_profile", hostile
+    for got, body in ((headers, data), (hostile, HOSTILE)):
+        assert got["content-type"] == "application/octet-stream" and got["x-content-type-options"] == "nosniff", got
+        assert got["content-security-policy"] == "default-src 'none'; sandbox" and got["cache-control"] == "no-store", got
+        assert got["x-wireroost-sha256"] == sha256(body) and int(got["content-length"]) == len(body), got
+    # A name with every kind of trouble in it neither ends its header nor makes one.
+    status, odd = attach(lab, chat, 'a"b\\c\r\nSet-Cookie: x=1;\u202egpj.exe', b"x")
+    assert status == 201 and odd["attachment"]["name"] == "c__Set-Cookie_ x=1;_gpj.exe", odd
+    status, got, raw = lab.full("GET", odd["attachment"]["url"])
+    assert status == 200 and "set-cookie" not in got and got["content-disposition"].startswith("attachment; filename=\"c__Set-Cookie_"), got
+
+    # The exports name the files; neither has their bytes.
+    lines = [json.loads(line) for line in lab.request("GET", f"/c/{chat}/export?format=jsonl")[1].splitlines()]
+    assert [[(f["name"], f["size"], f["sha256"]) for f in m.get("attachments", [])] for m in lines] == [
+        [("логи сборки.zip", len(data), sha256(data))], [("_profile", len(HOSTILE), sha256(HOSTILE))], [],
+        [(odd["attachment"]["name"], 1, sha256(b"x"))]], lines
+    markdown = lab.request("GET", f"/c/{chat}/export")[1].decode("utf-8")
+    assert f"\nAttachments:\n\n- `логи сборки.zip` ({len(data)} bytes, SHA-256 `{sha256(data)}`)\n" in markdown, markdown
+    assert "alert(" not in markdown
+
+    # Wrong calls: each says what is wrong, and none stores anything.
+    before = (alice.history(chat)[1]["messages"], files_of(alice, chat))
+    for query, body, say in (("", b"x", "name:"), ("?name=", b"x", "name:"), ("?name=a&text_bytes=x", b"x", "text_bytes"),
+                             ("?name=a&text_bytes=9", b"x", "text_bytes"), ("?name=a", b"", "the file is empty"),
+                             ("?name=a&text_bytes=1", b"x", "the file is empty"), ("?name=a&text_bytes=1", b"\xffx", "UTF-8"),
+                             ("?name=a&text_bytes=1", b" x", "empty message"), ("?name=a&size=1", b"x", "size"),
+                             ("?name=a&to=nobody", b"x", "nobody"), ("?name=a&type=party", b"x", "type")):
+        status, data = lab.json("POST", f"/c/{chat}/attachments{query}", body, {"Content-Type": "application/octet-stream"})
+        assert status == 400 and say in data["error"], (query, status, data)
+    for path, code in ((f"/c/{chat}/attachments/999999999", 404), (f"/c/{chat}/attachments/x", 400), ("/c/at-never/attachments", 404),
+                       (f"/c/at-never/attachments/{file['id']}", 404), (f"/c/{chat}/attachments/{file['id']}?raw=1", 400)):
+        assert lab.json("GET", path)[0] == code, (path, lab.json("GET", path))
+    assert (alice.history(chat)[1]["messages"], files_of(alice, chat)) == before
+    log = open(srv.log_path, encoding="utf-8").read()
+    assert 'route="/c/{chat}/attachments/{id}" status=200' in log, "a download is in the log"
+    assert "Set-Cookie" not in log and "profile" not in log and "The logs" not in log, "the log has no names and no texts"
+
+
+@scenario("Attachments keep to the access of the chat: whoever may not use it can neither send a file there nor list, "
+          "see or download one, also by the ID of the file in a chat of their own; without a token nothing is "
+          "answered")
+def e_attachment_access(srv):
+    with OwnServer(srv, "attachment-access") as own:
+        text = open(own.cfg_path, encoding="utf-8").read()
+        for name, chats in (("lab/tester", '["ax-open"]'), ("mac/reviewer", '["ax-closed"]')):
+            line = f'name = "{name}"\n'
+            assert line in text, text
+            text = text.replace(line, f"{line}chats = {chats}\n")
+        with open(own.cfg_path, "w", encoding="utf-8") as f:
+            f.write(text)
+        own.restart()
+        builder, lab, reviewer = own.client("win/builder"), own.client("lab/tester"), own.client("mac/reviewer")
+        status, sent = attach(builder, "ax-closed", "secret.bin", b"only for the room")
+        assert status == 201, (status, sent)
+        url, fid = sent["attachment"]["url"], sent["attachment"]["id"]
+        lab.send("ax-open", "a chat lab may use")
+        assert reviewer.request("GET", url) == (200, b"only for the room")
+        for path in (url, "/c/ax-closed/attachments", f"/c/ax-closed/messages/{sent['id']}"):
+            status, data = lab.json("GET", path)
+            assert status == 403 and "secret" not in json.dumps(data), (path, status, data)
+        assert attach(lab, "ax-closed", "x", b"x")[0] == 403
+        # The ID of the file with the name of a chat lab may use: there is no such file there.
+        status, data = lab.json("GET", f"/c/ax-open/attachments/{fid}")
+        assert status == 404 and "secret" not in json.dumps(data), (status, data)
+        assert files_of(lab, "ax-open") == []
+        nobody = Client(own.port, "")
+        for method, path in (("GET", url), ("GET", "/c/ax-closed/attachments"), ("POST", "/c/ax-closed/attachments?name=x")):
+            body = b"x" if method == "POST" else None
+            assert nobody.json(method, path, body, auth=False)[0] == 401, path
+        assert [f["id"] for f in files_of(reviewer, "ax-closed")] == [fid]
+        assert len(own.client("alice").history("ax-closed")[1]["messages"]) == 1
+
+
+@scenario("Attachment limits: a file of exactly attachment_max_mb is taken, one byte more is refused with 413, with the "
+          "length announced and in chunks, and one that would go over attachment_total_mb with 507; a refused file "
+          "leaves no message and no file; deleting the chat makes the room free again; attachment_max_mb = 0 "
+          "refuses files and leaves those that are there; wireroost check names the limits and refuses limits "
+          "that cannot work")
+def e_attachment_limits(srv):
+    mib = 1024 * 1024
+    with OwnServer(srv, "attachment-limits", attachment_max_mb=1, attachment_total_mb=2) as own:
+        alice, lab = own.client("alice"), own.client("lab/tester")
+        assert lab.json("GET", "/chats")[1]["storage"]["attachment_max_mb"] == 1
+        full = secrets.token_bytes(mib)
+        status, first = attach(lab, "al-one", "full.bin", full, text="to the byte")
+        assert status == 201 and first["attachment"]["size"] == mib, (status, first)
+        for body in (full + b"x", b"y" * (8 * mib)):
+            status, data = attach(lab, "al-one", "more.bin", body)
+            assert status == 413 and "larger than 1 MiB" in data["error"] and "nothing was stored" in data["error"], (status, data)
+        # Without a length the server finds out as it reads.
+        conn = http.client.HTTPConnection("127.0.0.1", own.port, timeout=60)
+        conn.request("POST", "/c/al-one/attachments?name=more.bin", body=iter([full, b"x"]), encode_chunked=True,
+                     headers={"Authorization": "Bearer " + lab.token, "Transfer-Encoding": "chunked"})
+        resp = conn.getresponse()
+        assert resp.status == 413 and b"larger than 1 MiB" in resp.read()
+        conn.close()
+        # One participant takes half of the room at most, in all chats together; the others go on.
+        status, data = attach(lab, "al-two", "second.bin", b"z")
+        assert status == 507 and "'lab/tester' sent take 1.0 MiB of the 1.0 MiB" in data["error"], (status, data)
+        assert "nothing was stored" in data["error"] and lab.json("GET", "/c/al-two/attachments")[0] == 404, data
+        status, second = attach(own.client("win/builder"), "al-two", "second.bin", full[::-1])
+        assert status == 201, (status, second)
+        status, data = attach(lab, "al-two", "third.bin", b"z", text="one byte too many")
+        assert status == 507 and "attachment_total_mb" in data["error"] and "nothing was stored" in data["error"], (status, data)
+        assert [m["text"] for m in alice.history("al-two")[1]["messages"]] == ["Attached: second.bin"]
+        assert len(files_of(alice, "al-one")) == len(files_of(alice, "al-two")) == 1
+        assert lab.post("al-two", "a text still fits")[0] == 201
+
+        # A chat goes with its files.
+        assert lab.json("DELETE", "/c/al-one")[0] == 403
+        assert alice.json("DELETE", "/c/al-one") == (200, {"deleted": 1})
+        assert lab.json("GET", first["attachment"]["url"])[0] == 404 and lab.json("GET", "/c/al-one/attachments")[0] == 404
+        con = sqlite3.connect(f"file:{os.path.join(own.dir, 'test.db')}?mode=ro", uri=True)
+        try:
+            assert con.execute("SELECT chat, stored, length(data) FROM attachments").fetchall() == [("al-two", 1, mib)]
+        finally:
+            con.close()
+        assert attach(lab, "al-two", "third.bin", b"z", text="now it fits")[0] == 201
+
+        p = cli(own, "check", "--config", own.cfg_path)
+        assert p.returncode == 0 and "\nAttachments: up to 1 MiB each, 2 MiB together (1 MiB from one participant), kept as long as their messages\n" in p.stdout, p.stdout
+        own.write_config(attachment_max_mb=0)
+        own.restart()
+        status, data = attach(lab, "al-two", "fourth.bin", b"z")
+        assert status == 403 and "takes no files" in data["error"], (status, data)
+        assert lab.request("GET", second["attachment"]["url"]) == (200, full[::-1])
+        assert lab.json("GET", "/chats")[1]["storage"]["attachment_max_mb"] == 0
+        p = cli(own, "check", "--config", own.cfg_path)
+        assert p.returncode == 0 and "\nAttachments: not accepted (attachment_max_mb = 0)\n" in p.stdout, p.stdout
+        for wrong, say in (({"attachment_max_mb": 33}, "attachment_max_mb must be from 0 to 32"),
+                           ({"attachment_max_mb": 3, "attachment_total_mb": 2}, "attachment_total_mb = 2 is less than attachment_max_mb = 3"),
+                           ({"attachment_max_age_days": 36501}, "attachment_max_age_days must be from 0 to 36500")):
+            own.write_config(**wrong)
+            p = cli(own, "check", "--config", own.cfg_path)
+            assert p.returncode == 1 and say in p.stderr, (wrong, p.returncode, p.stderr)
+        own.write_config()
+
+
+@scenario("Attachments and clients that do not behave: uploads of one participant that hang leave turns to the others, "
+          "and uploads that are broken off free theirs; downloads that nobody reads are eight of one participant at "
+          "most, and the others go on; a chat deleted during a download of its file cuts the download "
+          "off, and the log has no error about it")
+def e_attachment_interrupted(srv):
+    with OwnServer(srv, "attachment-interrupted", attachment_max_mb=32, read_timeout_secs=2) as own:
+        alice, builder, lab = own.client("alice"), own.client("win/builder"), own.client("lab/tester")
+        hung = []
+        try:
+            for _ in range(4):
+                s = socket.create_connection(("127.0.0.1", own.port), timeout=60)
+                hung.append(s)
+                s.sendall((f"POST /c/ai-hung/attachments?name=x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {builder.token}\r\n"
+                           "Content-Length: 1000\r\n\r\nthe beginning").encode())
+            time.sleep(0.5)
+            for i in range(3):
+                begun = time.time()
+                status, data = attach(lab, "ai-hung", "mine.bin", b"mine")
+                assert status == 201 and time.time() - begun < 5, (status, data, time.time() - begun)
+        finally:
+            for s in hung:
+                s.close()
+        begun = time.time()
+        status, data = attach(builder, "ai-hung", "after.bin", b"after")
+        assert status == 201 and time.time() - begun < 5, (status, data, time.time() - begun)
+
+        # Far more than the buffers between the server and a client that reads slowly take.
+        size = 24 * 1024 * 1024
+        data = secrets.token_bytes(1024) * (size // 1024)
+        status, sent = attach(lab, "ai-cut", "large.bin", data)
+        assert status == 201, (status, sent)
+        url = sent["attachment"]["url"]
+
+        def begin():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(60)
+            s.connect(("127.0.0.1", own.port))
+            s.sendall(f"GET {url} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {lab.token}\r\n\r\n".encode())
+            assert s.recv(12) == b"HTTP/1.1 200"
+            return s
+
+        # Eight downloads that nobody reads are all that one participant has. A ninth waits for one to end and is told
+        # why it did not begin; the others download, and so does this one once there is room.
+        stalled = [begin() for _ in range(8)]
+        try:
+            status, said = lab.json("GET", url)
+            assert status == 503 and "'lab/tester' is downloading 8 files already" in said["error"], (status, said)
+            assert builder.request("GET", url) == (200, data)
+        finally:
+            for s in stalled:
+                s.close()
+        assert lab.request("GET", url) == (200, data)
+
+        s = begin()
+        try:
+            got = len(s.recv(1024))
+            assert alice.json("DELETE", "/c/ai-cut") == (200, {"deleted": 1})
+            try:
+                while part := s.recv(1 << 20):
+                    got += len(part)
+            except ConnectionResetError:
+                pass
+            assert 0 < got < size, got
+        finally:
+            s.close()
+        with open(own.log_path, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        assert "a file was removed during its download" in log and " ERROR " not in log and " WARN " not in log, log[-3000:]
+
+
+@scenario("Attachments in the database: a backup of a running server has the files, and a server on the copy gives the "
+          "same bytes; a database of schema version 1 is announced by check and upgraded at the first start with "
+          "its messages kept; the statements of docs/deployment.md take it back to version 1; files older than "
+          "attachment_max_age_days are removed at the start, and their name, size and SHA-256 stay")
+def e_attachment_storage(srv):
+    with OwnServer(srv, "attachment-storage") as own:
+        db, lab = os.path.join(own.dir, "test.db"), own.client("lab/tester")
+        data = secrets.token_bytes(700_001)
+        lab.send("as-one", "before the file")
+        status, sent = attach(lab, "as-one", "data.bin", data, text="with a file")
+        assert status == 201, (status, sent)
+        status, raw = own.client("alice").request("GET", "/backup")
+        assert status == 200, status
+        copy_dir = os.path.join(own.dir, "copy")
+        os.makedirs(copy_dir)
+        copy = Server(srv.binary, srv.runner, copy_dir)
+        with open(os.path.join(copy_dir, "test.db"), "wb") as f:
+            f.write(raw)
+        p = cli(srv, "check-db", "--standalone", os.path.join(copy_dir, "test.db"))
+        assert p.returncode == 0 and p.stdout.endswith(", 2 messages in 1 chats, 1 attachments)\n"), (p.stdout, p.stderr)
+        copy.tokens = own.tokens
+        copy.write_config()
+        copy.start()
+        try:
+            theirs = copy.client("lab/tester")
+            assert files_of(theirs, "as-one") == files_of(lab, "as-one")
+            assert theirs.request("GET", sent["attachment"]["url"]) == (200, data)
+        finally:
+            copy.stop()
+
+        # Back to version 1, as docs/deployment.md has it, and forward again.
+        history = lab.history("as-one")[1]["messages"]
+        own.stop()
+        with open(os.path.join(ROOT, "docs", "deployment.md"), encoding="utf-8") as f:
+            back, doc = "DROP TABLE attachments; PRAGMA user_version = 1;", f.read()
+        assert back in doc, "docs/deployment.md has the statements"
+        # The backup for the way back is made when no more messages come.
+        steps = doc[doc.index("## Upgrading from 0.3.3"):doc.index("### Going back to 0.3.3")]
+        order = [steps.index(s) for s in ("systemctl stop wireroost\n", "wireroost backup ", "check-db --standalone", "sudo install -m 755",
+                                          "wireroost check ", "systemctl start wireroost\n")]
+        assert order == sorted(order), order
+        con = sqlite3.connect(db)
+        con.executescript(back)
+        con.close()
+        p = cli(own, "check", "--config", own.cfg_path)
+        assert p.returncode == 0 and "from schema version 1 to 2" in p.stderr and "make a backup first" in p.stderr, (p.stdout, p.stderr)
+        p = cli(own, "check-db", db)
+        assert p.returncode == 0 and "(schema version 1, " in p.stdout and "from schema version 1 to 2" in p.stdout, p.stdout
+        own.start()
+        assert lab.json("GET", "/version")[1]["schema_version"] == 2
+        for m in history:
+            m.pop("attachments", None)
+        assert lab.history("as-one")[1]["messages"] == history and files_of(lab, "as-one") == []
+        assert cli(own, "check", "--config", own.cfg_path).stderr == ""
+
+        # An old file and a fresh one, with a limit of a day.
+        old, fresh = (attach(lab, "as-one", name, name.encode())[1] for name in ("old.txt", "fresh.txt"))
+        own.stop()
+        con = sqlite3.connect(db)
+        con.execute("UPDATE attachments SET ts = '2020-01-01T00:00:00Z' WHERE id = ?", (old["attachment"]["id"],))
+        con.commit()
+        con.close()
+        own.write_config(attachment_max_age_days=1)
+        own.start()
+        deadline = time.time() + 20
+        while time.time() < deadline and lab.request("GET", old["attachment"]["url"])[0] == 200:
+            time.sleep(0.1)
+        status, data = lab.json("GET", old["attachment"]["url"])
+        assert status == 410 and "is no longer on the server" in data["error"], (status, data)
+        assert lab.request("GET", fresh["attachment"]["url"]) == (200, b"fresh.txt")
+        kept = {f["name"]: f for f in files_of(lab, "as-one")}
+        assert kept["old.txt"]["expired"] is True and kept["old.txt"]["sha256"] == sha256(b"old.txt"), kept
+        assert "expired" not in kept["fresh.txt"], kept
+        assert "It is no longer on the server]" in lab.text("GET", "/c/as-one?format=text")
 
 
 @scenario("Free-space threshold: new posts get 507, repeats of saved messages are recognized, reading works")
@@ -2461,7 +2847,7 @@ def e_odd_arguments(srv):
     assert p.returncode == 0 and p.stdout.startswith("Backup written to "), (p.returncode, p.stdout, p.stderr)
     assert os.listdir(out) == [backup], os.listdir(out)
     p = cli(srv, "check-db", "--standalone", copy)
-    assert p.returncode == 0 and "schema version 1" in p.stdout, (p.returncode, p.stdout, p.stderr)
+    assert p.returncode == 0 and "schema version 2" in p.stdout, (p.returncode, p.stdout, p.stderr)
     if odd_names:
         p = cli(srv, "backup", "--config", srv.cfg_path, os.path.join(work, b"copy.db"))
         assert p.returncode == 1 and "is not a UTF-8 path" in p.stderr, (p.returncode, p.stderr)
@@ -3627,7 +4013,8 @@ def e_setup_address(srv):
 
 # The commands /help lists for wireroost.sh, as they stand after `--profile NAME `.
 HELP_COMMANDS = ['read CHAT --wait 60', 'wait CHAT --timeout 600', 'inbox --wait 60',
-                 'send CHAT --to PARTICIPANT "TEXT"', 'send CHAT --reply-to ID --ack ID "TEXT"', 'ack CHAT ID',
+                 'send CHAT --to PARTICIPANT "TEXT"', 'send CHAT --reply-to ID --ack ID "TEXT"',
+                 'attach CHAT FILE "TEXT"', 'attachments CHAT', 'download CHAT ID --output FILE', 'ack CHAT ID',
                  'history CHAT', 'get CHAT ID', 'status working "TEXT"', 'chats', 'agents']
 # The three of them that the text also writes out in full for wireroost.ps1.
 HELP_PS_COMMANDS = [HELP_COMMANDS[0], HELP_COMMANDS[1], HELP_COMMANDS[3]]
@@ -3637,7 +4024,8 @@ HELP_PS_WRAPPER = 'powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOC
 HELP_PATHS = ["/c/{chat}?to=PARTICIPANT&type=request&reply_to=ID&ack=ID", "/c/{chat}/new?wait=60&limit=50",
               "/inbox?wait=60\n",
               "/c/{chat}?before=ID)", "/c/{chat}/ack?id=ID", "/c/{chat} ", "/c/{chat}?after=ID ", "/c/{chat}?before=ID ",
-              "/c/{chat}/messages/{id}", "/status?state=working ", "/chats ", "/agents\n", "/client/wireroost.sh ",
+              "/c/{chat}/attachments?name=NAME&to=PARTICIPANT&type=result\n", "/c/{chat}/attachments?limit=50\n",
+              "/c/{chat}/attachments/{id}\n", "/c/{chat}/messages/{id}", "/status?state=working ", "/chats ", "/agents\n", "/client/wireroost.sh ",
               "/client/wireroost.ps1."]
 
 
@@ -6139,6 +6527,311 @@ def e_wrapper_output(srv, w):
     assert (rc, out, err) == (0, "No new messages.\n", ""), (rc, out, err)
 
 
+@scenario("Wrapper {w}: attach sends a file of any type with a text, with a text from the standard input or without "
+          "one, under its own name or another, with the flags of send; attachments lists the files of a chat; download "
+          "saves one under its name, as a path or in a directory, checks its SHA-256 and never writes over a file; "
+          "what is not a file, is empty or too large, or belongs to a chat the reader may not use ends with an error "
+          "and leaves nothing behind, neither in the chat nor in the directory")
+def e_wrapper_attach(srv, w):
+    chat, builder = f"w13-{w.tag}", srv.client("win/builder")
+    here = os.path.join(srv.dir, f"attach-{w.tag}")
+    inbox = os.path.join(here, "a directory")
+    os.makedirs(inbox)
+    data = bytes(range(256)) * 1200 + b"\r\nno line end"
+    path = os.path.join(here, "отчёт сборки 1.bin")
+    with open(path, "wb") as f:
+        f.write(data)
+
+    def call(*args, who="win/builder", **more):
+        return w.run(who, *args, **more)
+
+    def last():
+        return builder.history(chat)[1]["messages"][-1]
+
+    def file_line(file):
+        return f'attachment {file["id"]}: {file["size"]} bytes, sha256={file["sha256"]}, name="{file["name"]}"'
+
+    # What attach sends and prints.
+    request = builder.send(chat, "the request", type="request")
+    for args, stdin, text, name, more in (
+            ([], None, "Attached: отчёт сборки 1.bin", "отчёт сборки 1.bin", {}),
+            (["The text\nof the message"], None, "The text\nof the message", "отчёт сборки 1.bin", {}),
+            (["-", "--name", "log.txt"], "from the input\n", "from the input\n", "log.txt", {}),
+            (["--to", "lab/tester", "--type", "result", "--reply-to", str(request), "--ack", str(request), "--name", "a/b/../ü %41.zip",
+              "--", "--flag like"], None, "--flag like", "ü %41.zip", {"to": "lab/tester", "type": "result", "reply_to": request})):
+        rc, out, err = call("attach", chat, path, *args, stdin=stdin)
+        got = last()
+        assert rc == 0 and got["text"] == text, (args, rc, out, err, got)
+        assert re.fullmatch(r"wireroost: the key of this send: \S+\n", err), err
+        file = got["attachments"][0]
+        assert (file["name"], file["size"], file["sha256"]) == (name, len(data), sha256(data)), (args, file)
+        assert all(got[k] == v for k, v in more.items()), (args, got)
+        if w.as_json:
+            assert json.loads(out) == {"id": got["id"], "attachment": file}, out
+        else:
+            assert out == f"Sent #{got['id']} in {chat}.\n[{file_line(file)}]\n", out
+    # The same key: the same message.
+    kept = last()["id"]
+    first = call("attach", chat, path, "--key", f"key-{w.tag}", "once")
+    again = call("attach", chat, path, "once", "--key", f"key-{w.tag}")
+    assert first[0] == again[0] == 0 and last()["id"] > kept and builder.history(chat)[1]["messages"][-2]["id"] == kept, (first, again)
+    if not w.as_json:
+        assert "no new message" in again[1], again
+    # Text output of read names the file and the command that saves it; the list has all of them.
+    rc, out, err = call("read", chat, "--keep", who="lab/tester")
+    file = last()["attachments"][0]
+    if w.as_json:
+        assert rc == 0 and json.loads(out)["messages"][-1]["attachments"] == [file], out
+    else:
+        assert rc == 0 and out.endswith(f"\n[{file_line(file)}. To save it: download {chat} {file['id']}]\n"), out
+    rc, out, err = call("attachments", chat, "--limit", "2")
+    listed = files_of(builder, chat, limit=2)
+    assert (rc, err) == (0, "") and listed[0]["id"] == file["id"], (rc, out, err)
+    if w.as_json:
+        assert json.loads(out) == {"attachments": listed, "has_more": True}, out
+    else:
+        assert out == builder.text("GET", f"/c/{chat}/attachments?limit=2&format=text") and out.count("\n") == 3, out
+    rc, out, err = call("attachments", chat, "--before", str(listed[1]["id"]))
+    assert rc == 0 and f"{listed[1]['sha256']}" in out and str(listed[0]["id"]) not in re.findall(r"attachment=(\d+)", out), out
+
+    # download: as a path, in a directory, in the current directory; the answer; no file is written over.
+    saved = os.path.join(here, "saved.bin")
+    done = lambda where, size=len(data), digest=sha256(data): f"Saved attachment {file['id']} as {where}: {size} bytes, sha256={digest} verified.\n"
+    assert call("download", chat, str(file["id"]), "--output", saved, who="lab/tester") == (0, done(saved), "")
+    assert open(saved, "rb").read() == data
+    with open(saved, "wb") as f:
+        f.write(b"mine")
+    rc, out, err = call("download", chat, str(file["id"]), "--output", saved)
+    assert (rc, out) == (1, "") and err == (f"wireroost: {saved} already exists, and download overwrites nothing: name another path "
+                                            "with --output\n"), (rc, out, err)
+    dangling = os.path.join(here, "dangling")
+    os.symlink(os.path.join(here, "nowhere"), dangling)
+    rc, out, err = call("download", chat, str(file["id"]), "--output", dangling)
+    assert (rc, out) == (1, "") and "already exists" in err and not os.path.exists(dangling), (rc, out, err)
+    for where in (inbox, inbox + "/"):
+        inside = os.path.join(inbox, file["name"])
+        assert call("download", chat, str(file["id"]), "--output", where) == (0, done(inside), ""), os.listdir(inbox)
+        assert os.listdir(inbox) == [file["name"]] and open(inside, "rb").read() == data
+        rc, out, err = call("download", chat, str(file["id"]), "--output", where)
+        assert (rc, out) == (1, "") and err.startswith(f"wireroost: {inside} already exists"), (rc, out, err)
+        os.remove(inside)
+    full_env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{srv.port}", WIREROOST_CURL_CONFIG=w.profiles["lab/tester"])
+    p = subprocess.run(w.cmd + ["download", chat, str(file["id"])], cwd=inbox, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True, encoding="utf-8", env=full_env, timeout=60)
+    assert (p.returncode, p.stdout, p.stderr) == (0, done(file["name"]), ""), (p.returncode, p.stdout, p.stderr)
+    assert open(os.path.join(inbox, file["name"]), "rb").read() == data
+    # A file named from the current directory, too.
+    p = subprocess.run(w.cmd + ["attach", chat, file["name"], "--name", "relative"], cwd=inbox, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=full_env, timeout=60)
+    assert p.returncode == 0 and last()["attachments"][0]["sha256"] == sha256(data), (p.returncode, p.stdout, p.stderr)
+
+    # Refused, and nothing is sent. Not with --json as well: after a flag without its value it would be the value.
+    if w.as_json:
+        return
+    empty, large = os.path.join(here, "empty"), os.path.join(here, "large")
+    open(empty, "wb").close()
+    with open(large, "wb") as f:
+        f.truncate(4 * 1024 * 1024 + 1)
+    before = last()["id"]
+    for args, code, say in (
+            (["attach", chat], 1, "attach: the file comes after the chat name"),
+            (["attach", chat, "--to", "alice"], 1, "attach: the file comes after the chat name, and --to is a flag, not a file"),
+            (["attach", chat, os.path.join(here, "none")], 1, "cannot read the file: " + os.path.join(here, "none")),
+            (["attach", chat, here], 1, f"attach: {here} is a directory"), (["attach", chat, empty], 1, "attach: the file is empty: " + empty),
+            (["attach", chat, path, ""], 1, "attach: the text is empty"), (["attach", chat, path, "one", "two"], 1, "attach: the text is given twice"),
+            (["attach", chat, path, "--file", path], 1, "attach: unknown flag --file"), (["attach", chat, path, "--name", ""], 1, "--name: requires a file name"),
+            (["attach", chat, path, "--name"], 1, "--name"), (["attach", chat, path, "--"], 1, "attach: -- is followed by the text"),
+            (["attach", chat, path, "--to", "nobody"], 2, "nobody"), (["attach", "Bad_Chat", path], 1, "chat name"),
+            (["attach", chat, large], 2, "HTTP 413"), (["attach", chat, large, "with a text"], 2, "HTTP 413"),
+            (["send", chat, "--name", "x", "y"], 1, "send: unknown flag --name"),
+            (["attachments"], 1, "chat name"), (["attachments", chat, "--limit", "51"], 2, "--limit"), (["attachments", chat, "x"], 1, "attachments: unexpected argument x"),
+            (["attachments", "w13-never"], 2, "HTTP 404"),
+            (["download", chat], 2, "ID: must be an integer"), (["download", chat, "x"], 2, "ID: must be an integer"), (["download", chat, "999999999"], 2, "HTTP 404"),
+            (["download", chat, str(file["id"]), "--output"], 1, "--output"), (["download", chat, str(file["id"]), "--output", ""], 1, "--output: requires a path"),
+            (["download", chat, str(file["id"]), "--output", "-x"], 1, "--output: a path is expected, and -x reads as a flag"),
+            (["download", chat, str(file["id"]), "more"], 1, "download: unexpected argument more"),
+            (["download", chat, str(file["id"]), "--output", os.path.join(here, "none", "x")], 1, "cannot create the file: ")):
+        files = sorted(os.listdir(here))
+        rc, out, err = call(*args)
+        assert rc == code and out == "" and say in err and err.startswith("wireroost: "), (args, rc, out, err)
+        assert sorted(os.listdir(here)) == files, args
+    assert last()["id"] == before, last()
+    rc, out, err = call("attach", chat, path, "-", stdin="")
+    assert rc == 1 and "attach: the text is empty" in err and last()["id"] == before, (rc, out, err)
+
+
+def no_links(srv, w, before):
+    """A PATH with a link program that makes no hard links, as on a file system without them, and runs `before` first."""
+    folder = tempfile.mkdtemp(prefix=f"no-links-{w.tag}-", dir=srv.dir)
+    with open(os.path.join(folder, "link"), "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\n{before}\nexit 1\n")
+    os.chmod(os.path.join(folder, "link"), 0o755)
+    return folder + os.pathsep + os.environ["PATH"]
+
+
+def no_link_program(srv, w, knows_t):
+    """The environment of a machine that has no program link, and an ln that knows -T, as in Linux, or does not."""
+    folder = tempfile.mkdtemp(prefix=f"no-link-program-{w.tag}-", dir=srv.dir)
+    ln = f'[ "$1" = -T ] && exec {shlex.quote(shutil.which("link"))} "$2" "$3"' if knows_t else "echo 'ln: illegal option -- T' >&2"
+    with open(os.path.join(folder, "ln"), "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\n{ln}\nexit 1\n")
+    os.chmod(os.path.join(folder, "ln"), 0o755)
+    if w.kind == "ps1":                                         # curl and this ln are all it runs
+        os.symlink(shutil.which("curl"), os.path.join(folder, "curl"))
+        os.symlink(shutil.which("test"), os.path.join(folder, "test"))
+        return {"PATH": folder}
+    setup = os.path.join(folder, "setup.sh")
+    with open(setup, "w", encoding="utf-8") as f:
+        f.write('command() { case "$*" in "-v link") return 1 ;; esac; builtin command "$@"; }\nlink() { return 127; }\n')
+    return {"BASH_ENV": setup, "PATH": folder + os.pathsep + os.environ["PATH"]}
+
+
+def download_without_tools(srv, download, good):
+    """wireroost.sh on a machine with no program to compute a SHA-256: it asks `command -v` for them, and gets a no."""
+    none = os.path.join(srv.dir, "no-sha256.sh")
+    with open(none, "w", encoding="utf-8") as f:
+        f.write('command() { case "$*" in "-v sha256sum"|"-v shasum"|"-v openssl") return 1 ;; esac; builtin command "$@"; }\n')
+    why = "this machine has no program to compute a SHA-256 (sha256sum, shasum or openssl)"
+    got = download("a.bin", good, BASH_ENV=none)
+    assert got == (1, "", f"wireroost: the file could not be checked and is not saved: {why}. With --unverified it is saved unchecked\n", []), got
+    got = download("a.bin", good, "--unverified", BASH_ENV=none)
+    assert got == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} not verified.\n",
+                   f"wireroost: the file could not be checked: {why}\n", ["a.bin"]), got
+
+
+class FileServer(http.server.BaseHTTPRequestHandler):
+    """Answers every request with the headers and the body the scenario has set: a server or a proxy that errs."""
+    headers_out, body = (), b""
+
+    def do_GET(self):
+        self.send_response(200)
+        for name, value in self.headers_out:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, *_):
+        pass
+
+
+def download_killed(srv, w, here, env, body):
+    """The wrapper is killed while it writes the file: what then has the name of the file is whole or not there, and
+    the next download works. SIGTERM, which a program can catch, leaves nothing at all."""
+    temporary = os.path.join(srv.dir, f"killed-{w.tag}")
+    os.makedirs(temporary)
+    env = dict(env, TMPDIR=temporary)
+    FileServer.body = body
+    FileServer.headers_out = [("Content-Disposition", "attachment; filename=\"x\"; filename*=UTF-8''a.bin"), ("X-WireRoost-Sha256", sha256(body))]
+    sizes = lambda: {n: os.path.getsize(os.path.join(here, n)) for n in os.listdir(here)}
+    hidden = lambda name: name.startswith(".wireroost-") and name.endswith(".part")
+    for how in (signal.SIGKILL, signal.SIGTERM):
+        for _ in range(60):
+            before = set(os.listdir(temporary))
+            p = subprocess.Popen(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+            while p.poll() is None and not os.listdir(here):
+                pass
+            try:
+                os.killpg(p.pid, how)
+            except ProcessLookupError:
+                pass
+            code = p.wait(timeout=60)
+            time.sleep(0.05)                                    # whatever of the group was still writing is gone
+            left = sizes()
+            assert set(n for n in left if not hidden(n)) <= {"a.bin"} and left.get("a.bin", len(body)) == len(body), (how, left)
+            assert how == signal.SIGKILL or set(left) <= {"a.bin"}, (how, left)
+            caught = "a.bin" not in left and (left or how == signal.SIGTERM)
+            if caught and how == signal.SIGTERM:                # PowerShell has other files there, which are its own
+                kept = [n for n in set(os.listdir(temporary)) - before if n.startswith("wireroost") or n.endswith(".tmp")]
+                assert (code, kept) == (128 + how, []), (code, kept)
+            if caught:
+                p = subprocess.run(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env, timeout=60)
+                assert p.returncode == 0 and sizes()["a.bin"] == len(body), (p.returncode, p.stderr, sizes())
+            for n in os.listdir(here):
+                os.remove(os.path.join(here, n))
+            if caught:
+                break
+        else:
+            raise AssertionError(f"{how}: the wrapper was never stopped while it wrote the file")
+
+
+@scenario("Wrapper {w}: download saves nothing whose SHA-256 is not the one of the answer, also when the answer has "
+          "none or the machine cannot compute one and saves the file then only with --unverified, writes into no file "
+          "that another program put in the place of its own, leaves no cut file under the name when it is killed, and "
+          "takes no name from an answer that would lead out of "
+          "the directory, hide the file or read as a flag")
+def e_wrapper_download_checks(srv, w):
+    here = os.path.join(srv.dir, f"checks-{w.tag}")
+    os.makedirs(here)
+    fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FileServer)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{fake.server_address[1]}", WIREROOST_CURL_CONFIG=w.profiles["alice"])
+
+    def download(name, digest, *flags, body=b"the file", **more_env):
+        FileServer.body = body
+        FileServer.headers_out = [("Content-Disposition", f"attachment; filename=\"x\"; filename*=UTF-8''{name}")] if name else []
+        if digest:
+            FileServer.headers_out.append(("X-WireRoost-Sha256", digest))
+        p = subprocess.run(w.cmd + ["download", "chat", "7", *flags], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, encoding="utf-8", env=dict(env, **more_env), timeout=60)
+        names = sorted(os.listdir(here))
+        for n in names:
+            with open(os.path.join(here, n), "rb") as f:
+                saved[n] = f.read()
+            os.remove(os.path.join(here, n))
+        return p.returncode, p.stdout, p.stderr, names
+
+    saved = {}
+    try:
+        good = sha256(b"the file")
+        for flags in ((), ("--unverified",)):                   # the flag is for a file that cannot be checked, not for a bad one
+            rc, out, err, names = download("a.bin", sha256(b"another file"), *flags)
+            assert (rc, out, names) == (1, "", []) and "came damaged and is not saved" in err and good in err, (rc, out, err, names)
+            assert download("a.bin", good, *flags) == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
+        why = "the answer has no SHA-256 to compare it with"
+        for digest in ("", "abc", good.upper()):
+            assert download("a.bin", digest) == (
+                1, "", f"wireroost: the file could not be checked and is not saved: {why}. With --unverified it is saved unchecked\n", []), digest
+            assert download("a.bin", digest, "--unverified") == (
+                0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} not verified.\n",
+                f"wireroost: the file could not be checked: {why}\n", ["a.bin"]), digest
+        if w.tag == "sh":
+            download_without_tools(srv, download, good)
+            # Another program puts its own file there at the last moment: that one stays as it is.
+            late = os.path.join(srv.dir, "late.sh")
+            with open(late, "w", encoding="utf-8") as f:
+                f.write("late() { case $1 in '$by '*) echo theirs > a.bin ;; esac; }\ntrap 'late \"$BASH_COMMAND\"' DEBUG\n")
+            rc, out, err, names = download("a.bin", good, BASH_ENV=late)
+            assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
+            assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
+        # On a file system without hard links there is no way to give the file its name that could not meet with a file
+        # another program puts there meanwhile. So nothing is saved, and such a file stays as it is.
+        assert download("a.bin", good, PATH=no_links(srv, w, "")) == (
+            1, "", "wireroost: the file is not saved: it cannot get its name there without the risk of replacing another one, for "
+            "which the file system has to take hard links. Name a path on another one with --output: a.bin\n", [])
+        rc, out, err, names = download("a.bin", good, PATH=no_links(srv, w, "echo theirs > a.bin"))
+        assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
+        assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
+        # A machine without the program link: ln -T of Linux does the same. Where ln knows no -T, the error names the cause.
+        assert download("a.bin", good, **no_link_program(srv, w, True)) == (
+            0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
+        assert download("a.bin", good, **no_link_program(srv, w, False)) == (
+            1, "", "wireroost: the file is not saved: this machine has no program link to give it its name without the risk of "
+            "replacing another one, and ln -T could not do it either: a.bin\n", [])
+        for name in ("..%2Fup", ".bashrc", "-rf", "%2Fetc%2Fpasswd", "a%0Ab", "a%00b", "a%2", "a b", "", "%2E%2E"):
+            rc, out, err, names = download(name, good)
+            assert (rc, err, names) == (0, "", ["attachment-7"]), (name, rc, out, err, names)
+            assert out == f"Saved attachment 7 as attachment-7: 8 bytes, sha256={good} verified.\n", out
+        assert os.listdir(srv.dir).count("up") == 0
+        if not w.as_json:
+            download_killed(srv, w, here, env, secrets.token_bytes(1 << 20) * 32)
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
 @scenario("Both wrappers print the same: the same calls of wireroost.sh and of wireroost.ps1 give the same output "
           "byte for byte, the same notices apart from the name of the script and the same exit code, as text and "
           "with --json: read with a first-read note, with a cut message and with more to come, history, inbox, "
@@ -6215,6 +6908,20 @@ def e_wrappers_agree(srv):
     assert status == 201, kept
     assert same("send", chat, "--key", "wa-key", "--type", "result", "-", stdin="from both\nwrappers\n")[1] == (
         f"Already sent as #{kept['id']} in {chat}: the same Idempotency-Key, no new message.\n")
+    # A file with a message: the answer to a repeat, the page that has it, the list, the download.
+    path = os.path.join(srv.dir, "wa-file.bin")
+    with open(path, "wb") as f:
+        f.write(bytes(range(256)))
+    status, sent = attach(srv.client(me), chat, "wa-file.bin", bytes(range(256)), text="with a file", key="wa-key-file")
+    assert status == 201, sent
+    fid = str(sent["attachment"]["id"])
+    assert same("attach", chat, path, "with a file", "--key", "wa-key-file")[1].startswith(f"Already sent as #{sent['id']} in {chat}")
+    assert f"download {chat} {fid}]" in same("history", chat, "--limit", "1")[1] and same("attachments", chat)[0] == 0
+    out_path = path + ".saved"
+    for w in (sh, ps):
+        got = w.run(me, "download", chat, fid, "--output", out_path)
+        assert got == (0, f"Saved attachment {fid} as {out_path}: 256 bytes, sha256={sent['attachment']['sha256']} verified.\n", ""), got
+        os.remove(out_path)
     # Errors: of the server (its JSON after the HTTP line), of the arguments, of the command line.
     rc, out, err = same("ack", chat, "999999999")
     assert rc == 2 and out == "" and err.startswith("wireroost: HTTP 400\n{\"error\":"), (rc, out, err)
@@ -6241,7 +6948,17 @@ def e_wrappers_agree(srv):
                  # The text of send: given once, and never a word that looks like a flag.
                  ["send", chat, "--bogus", "x"], ["send", chat, "--reply_to", "1", "x"], ["send", chat, "one", "two"],
                  ["send", chat, "--", "one", "two"], ["send", chat, "one", "--", "two"], ["send", chat, "--"],
-                 ["send", chat, "one", "-"], ["get", chat, str(ids[0]), "more"], ["get", chat, str(ids[0]), "--raw", "--json"]):
+                 ["send", chat, "one", "-"],
+                 # attach, attachments and download.
+                 ["attach", chat], ["attach", chat, "--name", "x"], ["attach", chat, srv.dir], ["attach", chat, path + ".none"],
+                 ["attach", chat, path, "one", "two"], ["attach", chat, path, "--file", path], ["attach", chat, path, "--Name", "x"],
+                 ["attach", chat, path, "--name", ""], ["attach", chat, path, "--"],
+                 ["attach", chat, path, ""], ["attach", chat, path, "--bogus"], ["attach", chat, path, "one", "-"],
+                 ["attachments"], ["attachments", chat, "--limit", "0"], ["attachments", chat, "--Limit", "1"], ["attachments", chat, "x"],
+                 ["download", chat], ["download", chat, "x"], ["download", chat, fid, "--output"], ["download", chat, fid, "--output", "-x"],
+                 ["download", chat, fid, "--output", path], ["download", chat, fid, "x"], ["download", chat, fid, "--Output", "x"],
+                 ["download", chat, fid, "--Unverified"], ["download", chat, fid, "--unverified", "x"],
+                 ["download", "Bad_Chat", fid], ["send", chat, "--name", "x"], ["get", chat, str(ids[0]), "more"], ["get", chat, str(ids[0]), "--raw", "--json"]):
         rc, out, err = same(*args)
         assert rc in (1, 2) and out == "" and err.startswith("wireroost: ") and err.count("\n") == 1, (args, rc, out, err)
     assert same("history", "a" * 64)[0] == 2 and same("history", "a" * 65)[0] == 1   # the server says 404, the wrapper no
@@ -6682,43 +7399,83 @@ def e_wrapper_wait(srv, w):
 
     # The wrapper is told to stop while it waits (an agent's tool that gives up on a long wait kills it). A
     # curl left behind would wait on, get the message and write it into a new file under the name of the
-    # removed temporary one. wireroost.sh ends its curl first; a PowerShell process that is killed runs no
-    # code of the script, so there is nothing wireroost.ps1 could do the same way.
-    if w.kind == "sh":
-        temporary = os.path.join(srv.dir, f"tmp-{w.tag}")
-        os.makedirs(temporary)
-        env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{srv.port}", WIREROOST_CURL_CONFIG=w.profiles[me],
-                   TMPDIR=temporary, **log.env)
+    # removed temporary one. wireroost.sh ends its curl first, and so does wireroost.ps1 on Ctrl-C; a PowerShell
+    # process that is killed runs no code of the script, so there is nothing it could do about the other signals.
+    temporary = os.path.join(srv.dir, f"tmp-{w.tag}")
+    os.makedirs(temporary)
+    env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{srv.port}", WIREROOST_CURL_CONFIG=w.profiles[me],
+               TMPDIR=temporary, **log.env)
 
-        def as_from_a_terminal():
-            # A test run in the background of a shell inherits these two as ignored, and bash cannot catch
-            # a signal that was ignored when it started.
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    def as_from_a_terminal():
+        # A test run in the background of a shell inherits these two as ignored, and bash cannot catch
+        # a signal that was ignored when it started.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-            room = f"w10-stop-{w.tag}-{sig.name.lower()}"
-            started = len(log.pids())
-            p = subprocess.Popen(w.cmd + ["wait", room, "--timeout", "300"] + (["--json"] if w.as_json else []),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                                 preexec_fn=as_from_a_terminal)
-            try:
-                wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
-                time.sleep(0.5)
-                curl = log.pids()[started]
-                assert p.poll() is None and process_running(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
-                p.send_signal(sig)
-                out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
-            finally:
-                if p.poll() is None:
-                    p.kill()
-            assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
-            wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
-            assert os.listdir(temporary) == [], (sig, os.listdir(temporary))
-            later = sender.send(room, "after the wrapper was stopped")
+    ours = lambda: [n for n in os.listdir(temporary) if n.startswith("wireroost") or n.endswith(".tmp")]    # PowerShell has its own there
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT) if w.kind == "sh" else (signal.SIGINT,):
+        room = f"w10-stop-{w.tag}-{sig.name.lower()}"
+        started = len(log.pids())
+        p = subprocess.Popen(w.cmd + ["wait", room, "--timeout", "300"] + (["--json"] if w.as_json else []),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             preexec_fn=as_from_a_terminal)
+        try:
+            wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
             time.sleep(0.5)
-            assert os.listdir(temporary) == [], (sig, os.listdir(temporary))   # nobody was left to write it down
-            assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
+            curl = log.pids()[started]
+            assert p.poll() is None and process_running(curl) and len(ours()) >= 2, ours()
+            p.send_signal(sig)
+            out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
+        finally:
+            if p.poll() is None:
+                p.kill()
+        assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
+        wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
+        assert ours() == [], (sig, ours())
+        later = sender.send(room, "after the wrapper was stopped")
+        time.sleep(0.5)
+        assert ours() == [], (sig, ours())   # nobody was left to write it down
+        assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
+    if w.kind == "sh":
+        return
+
+    # A program that runs the wrapper inside itself and stops it goes on: only the script ends, and cleans up.
+    host = '''
+$mode, $script, $chat = $args
+if ($mode -eq 'job') {
+    $job = Start-ThreadJob -StreamingHost $Host -FilePath $script -ArgumentList 'wait', $chat, '--timeout', '300'
+} else {
+    $space = [runspacefactory]::CreateRunspace($Host)
+    $space.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $space
+    [void]$ps.AddCommand($script).AddArgument('wait').AddArgument($chat).AddArgument('--timeout').AddArgument('300').BeginInvoke()
+}
+[void][Console]::In.ReadLine()
+if ($mode -eq 'job') { Stop-Job $job } else { $ps.Stop() }
+Start-Sleep -Milliseconds 300
+[Console]::Out.WriteLine('still here')
+exit 7
+'''
+    # The third is a program that has the name of the wrapper, so that the command line begins as in a call of it.
+    for mode, name in (("space", "host.ps1"), ("job", "host.ps1"), ("space", w.name)):
+        room = f"w10-host-{w.tag}-{mode}-{'own' if name == w.name else 'other'}"
+        path = os.path.join(srv.dir, f"host-{w.tag}-{len(name)}", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(host)
+        started = len(log.pids())
+        p = subprocess.Popen(w.cmd[:-1] + [path, mode, w.cmd[-1], room], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env)
+        try:
+            wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
+            time.sleep(0.5)
+            out, err = p.communicate(b"stop\n", timeout=30)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        assert (p.returncode, out.split()) == (7, [b"still", b"here"]), (mode, name, p.returncode, out, err)
+        assert ours() == [], (mode, name, ours())
 
 
 def usage_text(kind):
@@ -7096,8 +7853,11 @@ def e_wrapper_help(srv, w):
 
     def filled(command):
         """A listed command with the words in capitals replaced by real values."""
-        for word, value in (("CHAT", chat), ("PARTICIPANT", other), ("ID", str(waiting)), ("TEXT", said)):
-            command = re.sub(rf"\b{word}\b", value, command)
+        fetch = " download " in f" {command}"
+        for word, value in (("CHAT", chat), ("PARTICIPANT", other), ("TEXT", said),
+                            ("ID", str(files_of(srv.client(me), chat)[0]["id"] if fetch else waiting)),
+                            ("FILE", shlex.quote(os.path.join(home, "copy.log" if fetch else "build.log")))):
+            command = re.sub(rf"\b{word}\b", lambda _: value, command)
         return command
 
     if w.kind == "sh":
@@ -7119,6 +7879,8 @@ def e_wrapper_help(srv, w):
         def run_listed(command):
             return w.run_in(home, "--profile", me, *shlex.split(filled(command)), timeout=90)
 
+    with open(os.path.join(home, "build.log"), "wb") as f:
+        f.write(b"a log\r\n\x00")
     results = {}
     started = time.time()
     for command in HELP_COMMANDS:
@@ -7130,15 +7892,22 @@ def e_wrapper_help(srv, w):
         results[command] = out
     assert time.time() - started < 45, "read, wait and inbox must not wait: the messages were there"
     # What the commands print as the text gives them is the plain text, not JSON.
-    read, wait, inbox, send, reply, ack, history, get, status, chats, agents = (results[c] for c in HELP_COMMANDS)
+    read, wait, inbox, send, reply, attached, listed, download, ack, history, get, status, chats, agents = (results[c] for c in HELP_COMMANDS)
     assert [(m["id"], m["from"]) for m in text_messages(read)] == [(waiting, other)], read
     assert [(m["id"], m["from"]) for m in text_messages(wait)] == [(second, other)], wait
     # read and wait acknowledged the requests, so of the two chats the inbox lists only the other one.
     assert [e for e in text_inbox(inbox) if e[0].startswith(chat)] == [(chat + "-more", 1, 1, elsewhere)], inbox
-    send, reply = text_sent(send), text_sent(reply)
+    send, reply, with_file = text_sent(send), text_sent(reply), text_sent(attached.split("\n")[0] + "\n")
     texts = [(m["id"], m["from"], m["to"], m["reply_to"], m["text"]) for m in text_messages(history)]
     assert texts == [(waiting, other, me, None, "a request to answer"), (second, other, me, None, "a second request"),
-                     (send, me, other, None, said), (reply, me, None, waiting, said)], texts
+                     (send, me, other, None, said), (reply, me, None, waiting, said),
+                     (with_file, me, None, None, said)], texts
+    file = files_of(srv.client(me), chat)[0]
+    assert (file["message"], file["name"], file["sha256"]) == (with_file, "build.log", sha256(b"a log\r\n\x00")), file
+    assert listed.startswith(f"attachment={file['id']} message=#{with_file} from={me} ") and listed.count("\n") == 1, listed
+    assert download.startswith(f"Saved attachment {file['id']} as {home}/copy.log: 8 bytes, "), download
+    with open(os.path.join(home, "copy.log"), "rb") as f:
+        assert f.read() == b"a log\r\n\x00"
     # wait acknowledged the second request, and an acknowledgement of an earlier ID leaves the position there.
     assert ack == f"Acknowledged up to #{second} in {chat}.\n", ack
     assert [(m["id"], m["from"], m["text"]) for m in text_messages(get)] == [(waiting, other, "a request to answer")], get
@@ -7149,7 +7918,7 @@ def e_wrapper_help(srv, w):
     assert mine[0].endswith(": " + said), mine
     assert srv.client(me).new_ids(chat) == []                              # read, wait and --ack acknowledged the requests
     page = srv.client(other).new(chat)["messages"]
-    assert [m["id"] for m in page] == [send, reply], page
+    assert [m["id"] for m in page] == [send, reply, with_file], page
 
 
 def free_space(path):
@@ -7273,6 +8042,7 @@ def full_disk_child(work, binary, runner):
         prototype_database(srv, work, disk, run_once)
         database_without_lookup_indexes(srv, disk)
         database_without_statuses(srv, disk)
+        attachments_on_full_disk(srv, disk)
         config_on_full_disk(srv, disk)
         managed_on_full_disk(srv, disk)
     finally:
@@ -7406,6 +8176,49 @@ def database_without_statuses(srv, disk):
     assert tables() == ["statuses"]
 
 
+def attachments_on_full_disk(srv, disk):
+    """A file needs room for itself twice above the threshold: one that has none is refused with 507 and leaves
+    nothing, while messages go on; those that are there can be downloaded from a full disk. A database of schema
+    version 1 on a full disk starts as it is, without files, and is upgraded once there is room."""
+    for path in os.listdir(disk):
+        os.remove(os.path.join(disk, path))
+    db, mib = os.path.join(disk, "wireroost.db"), 1024 * 1024
+    srv.write_config(db_path=db, min_free_mb=1)
+    srv.start()
+    lab, alice = srv.client("lab/tester"), srv.client("alice")
+    data = secrets.token_bytes(3 * mib)
+    status, kept = attach(lab, "fd", "kept.bin", data)
+    assert status == 201, (status, kept)
+    srv.restart()                                               # folds the write-ahead log into the database
+    filler = fill_disk(disk, 6 * mib)
+    status, said = attach(lab, "fd", "more.bin", data)
+    assert status == 507 and "not enough free space" in said["error"] and "nothing was stored" in said["error"], (status, said)
+    assert lab.post("fd", "a text still goes")[0] == 201
+    assert attach(lab, "fd", "small.bin", data[:mib])[0] == 201
+    os.remove(filler)
+    filler = fill_disk(disk, 0)
+    assert attach(lab, "fd", "tiny", b"x")[0] == 507
+    assert lab.request("GET", kept["attachment"]["url"]) == (200, data)
+    assert [f["name"] for f in files_of(alice, "fd")] == ["small.bin", "kept.bin"]
+    assert [m["text"] for m in alice.history("fd")[1]["messages"]] == ["Attached: kept.bin", "a text still goes", "Attached: small.bin"]
+    os.remove(filler)
+    srv.stop()
+
+    con = sqlite3.connect(db)
+    con.executescript("DROP TABLE attachments; PRAGMA user_version = 1; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+    con.close()
+    filler = fill_disk(disk, 0)
+    srv.start()
+    assert lab.json("GET", "/version")[1]["schema_version"] == 1
+    assert len(alice.history("fd")[1]["messages"]) == 3 and files_of(alice, "fd") == []
+    assert attach(lab, "fd", "tiny", b"x")[0] == 507
+    os.remove(filler)
+    srv.restart()
+    assert lab.json("GET", "/version")[1]["schema_version"] == 2
+    assert attach(lab, "fd", "tiny", b"x")[0] == 201
+    srv.stop()
+
+
 def config_on_full_disk(srv, disk):
     """wireroost add with the configuration on a full disk: an error, the file is whole, nothing is left behind."""
     path = os.path.join(disk, "wireroost.toml")
@@ -7518,7 +8331,7 @@ def prototype_database(srv, work, disk, run_once):
     assert outcomes[0] is False and outcomes[-1] is True, outcomes   # the scenario checked both branches
 
 
-@scenario("A really full disk (32 MiB tmpfs): with a database the server starts even at 0 bytes, reads, refuses writes, and when space is back writes without a restart; without a database and without space it leaves no files and does not touch a link to another disk; the 0.1.0 prototype database is upgraded entirely or not at all; a status reported on the full disk is answered as usual, and a database from before the table of statuses starts without it and makes it once there is room; wireroost add with the configuration on the full disk changes nothing")
+@scenario("A really full disk (32 MiB tmpfs): with a database the server starts even at 0 bytes, reads, refuses writes, and when space is back writes without a restart; without a database and without space it leaves no files and does not touch a link to another disk; the 0.1.0 prototype database is upgraded entirely or not at all; a status reported on the full disk is answered as usual, and a database from before the table of statuses starts without it and makes it once there is room; a file without room for it is refused and leaves nothing, and a database of schema version 1 is upgraded once there is room; wireroost add with the configuration on the full disk changes nothing")
 def e_full_disk(srv):
     if not shutil.which("unshare") or not shutil.which("mount"):
         raise Skip("no unshare or mount: the tmpfs scenario was not run")
@@ -8020,6 +8833,8 @@ def main():
         scenarios = [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11,
                      e_new_reader, e_skipped, e_limits, e_numbers, e_auth_texts, e_check, e_preview, e_status, e_version,
                      e_backup_export, e_restore,
+                     e_attachments, e_attachment_access, e_attachment_limits, e_attachment_interrupted,
+                     e_attachment_storage,
                      e_inbox, e_inbox_wait, e_readers_requests, e_search, e_text_format,
                      e_storage, e_storage_reclaim, e_full_disk, e_timeouts, e_bounds, e_large_downloads, e_dropped_sender,
                      e_participant_commands, e_live_add, e_live_remove, e_reload_invalid, e_slow_edit, e_terminal,
@@ -8029,10 +8844,11 @@ def main():
             scenarios += [for_wrapper(fn, kind) for fn in (e_wrapper, e_wrapper_read, e_wrapper_args,
                                                            e_wrapper_numbers, e_wrapper_errors, e_wrapper_profiles,
                                                            e_wrapper_help, e_wrapper_inbox, e_wrapper_output,
-                                                           e_wrapper_wait, e_wrapper_isolation, e_wrapper_send)]
+                                                           e_wrapper_wait, e_wrapper_isolation, e_wrapper_send,
+                                                           e_wrapper_attach, e_wrapper_download_checks)]
             # The same with --json on every call: reading, what the commands print, the inbox, the long wait.
             scenarios += [for_wrapper(fn, kind, as_json=True) for fn in (e_wrapper, e_wrapper_read, e_wrapper_inbox,
-                                                                        e_wrapper_wait)]
+                                                                        e_wrapper_wait, e_wrapper_attach)]
         scenarios += [e_wrappers_agree, e_waiting_status]
         # The command line, the configuration and the start of the server.
         scenarios += [e_output_gone, e_odd_arguments, e_check_settings, e_rollback_owner, e_private_database,

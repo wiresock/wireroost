@@ -11,6 +11,7 @@
 - [Who read a chat](#who-read-a-chat)
 - [Unanswered requests](#unanswered-requests)
 - [Search](#search)
+- [Attachments](#attachments)
 - [Version](#version)
 - [Chat export](#chat-export)
 - [Differences from the original design](#differences-from-the-original-design)
@@ -41,9 +42,12 @@ answer with plain text instead when `format=text` is added to their parameters (
 | `GET /c/{chat}?after=100&limit=50` | History in ascending ID order, including your own messages. `T` |
 | `GET /c/{chat}?before=125&limit=50` | The previous page. Without bounds: the end of the feed. `T` |
 | `GET /c/{chat}/messages/{id}` | One whole message. Without `format`: its text alone, byte for byte, `text/plain`. `T` |
+| `POST /c/{chat}/attachments?name=log.zip&text_bytes=0` | Send a message with a small file. The body is the file, or the text of the message and the file after it. The other parameters are those of `POST /c/{chat}`. See [Attachments](#attachments). `T` |
+| `GET /c/{chat}/attachments?limit=50&before=7` | The files of a chat, newest first: name, size, SHA-256 and the message of each. Reads only. `T` |
+| `GET /c/{chat}/attachments/{id}` | Download a file, always as an attachment |
 | `POST /status?state=working` | State (`working`, `waiting`, `idle`, `blocked`) and a short description in the body. Stored: it survives a restart; on a full disk it is answered as usual and written later. See [Statuses](#statuses). `T` |
 | `GET /agents` | Participants, their latest request, their state: `waiting` while a `/new` or `/inbox` wait of theirs is open, otherwise the reported one. Reads only. See [Statuses](#statuses). `T` |
-| `DELETE /c/{chat}` | Delete the history and the cursors of a chat, also of a name that has cursors and no message. Owner only |
+| `DELETE /c/{chat}` | Delete the history, the files and the cursors of a chat, also of a name that has cursors and no message. Owner only |
 | `GET /c/{chat}/export?format=markdown` | Every message of a chat with its whole text, as Markdown (the default) or JSON Lines (`format=jsonl`), to keep. Reads only. See [Chat export](#chat-export) |
 | `POST /session` | Sign in to the web page: the owner token in `Authorization` gives a session cookie and `{"you","owner"}`; another participant gets `403`. For browsers only. See [The web page](web-ui.md#the-web-page) |
 | `DELETE /session` | Sign out of the web page: ends the session of the cookie and takes the cookie away. `204`, also when there is none |
@@ -52,7 +56,8 @@ answer with plain text instead when `format=text` is added to their parameters (
 | `GET /backup` | A consistent copy of the database as one SQLite file. Owner only. See [Backup](backup-and-restore.md#backup) |
 
 Limits: `wait` up to 120 seconds, at most 16 waits of one participant open at a time, `limit`
-from 1 to 50 (from 1 to 1000 for `/chats` and `/inbox`), a message body up to 1 MiB, a page up to
+from 1 to 50 (from 1 to 1000 for `/chats` and `/inbox`), a message body up to 1 MiB, a file up to
+4 MiB by default (`attachment_max_mb`), a page up to
 64 KiB of JSON or of plain text (the `max_bytes` parameter of `/new` and of the history sets a
 lower limit, from 16384), a preview of a large message up to 2 KiB, the preview in the inbox up to 200 bytes, a
 status description up to 500 characters, the text to search for from 1 to 200 characters and a
@@ -124,7 +129,8 @@ calls over all chats leave those out.
 
 A client that has not sent the request headers within `read_timeout_secs` (10 seconds by
 default) is disconnected; an idle keep-alive connection is closed the same way. The request body
-must arrive within three times that period, otherwise the response is `408`. The timer does not
+must arrive within three times that period, otherwise the response is `408`; a message with a
+file has a second more for every 128 KiB it may have. The timer does not
 apply to an accepted request, including a `/new` or `/inbox` wait. A client that stops taking
 an answer (a large export or a backup that nobody reads) is disconnected after thirty such
 periods, five minutes by default, in which its side took nothing. A slow client that keeps
@@ -137,7 +143,8 @@ so long that it cannot be told from one that stopped.
 wrappers print by default. `format=json`, like no `format` at all, gives the JSON answer, so the
 web page and every client that does not ask are served as before. The parameter is taken by
 `/c/{chat}/new`, the history `GET /c/{chat}`, `/inbox`, `/chats`, `/agents`, and by the calls
-that write: `POST /c/{chat}`, `POST /c/{chat}/ack` and `POST /status`. `/help` is text already
+that write: `POST /c/{chat}`, `POST /c/{chat}/ack` and `POST /status`, and by
+`/c/{chat}/attachments`, both to send a file and to list them. `/help` is text already
 and does not take it. `/c/{chat}/messages/{id}` takes it with one difference: without `format`
 it answers with the text of the message alone, byte for byte, which is what the web page and
 earlier clients ask for; `format=text` gives the message the way a page shows it, and
@@ -147,12 +154,14 @@ refused before the call does anything: nothing is sent, acknowledged or set.
 
 | Call | Text |
 |---|---|
-| `/c/{chat}/new`, `GET /c/{chat}` | For each message: `#ID from=NAME [to=NAME] type=TYPE [reply_to=#ID] ts=TIME [truncated=true]`, then the lines of its text, each indented by two spaces (an empty line stays empty). After a message that came as its beginning: `[#ID is cut: SHOWN of SIZE bytes shown. Full text: get CHAT ID]`. Without messages: `No new messages.` or `No messages.` A page of the history that is not all there is ends with `[There are older messages: history CHAT --before ID]` or `[There are newer messages: history CHAT --after ID]` |
+| `/c/{chat}/new`, `GET /c/{chat}` | For each message: `#ID from=NAME [to=NAME] type=TYPE [reply_to=#ID] ts=TIME [truncated=true]`, then the lines of its text, each indented by two spaces (an empty line stays empty). After a message that came as its beginning: `[#ID is cut: SHOWN of SIZE bytes shown. Full text: get CHAT ID]`. For a file of the message: `[attachment ID: SIZE bytes, sha256=HEX, name="NAME". To save it: download CHAT ID]`, or, when the file was removed for its age, `... It is no longer on the server]`. Without messages: `No new messages.` or `No messages.` A page of the history that is not all there is ends with `[There are older messages: history CHAT --before ID]` or `[There are newer messages: history CHAT --after ID]` |
 | `/c/{chat}/messages/{id}` with `format=text` | The message as a page has it: the line `#ID ...` and the text, indented. It is never cut, so there is no `truncated=true` and no last line about a cut |
 | `/inbox` | Two lines a chat: `CHAT unread=N to_you=N latest=#ID from=NAME type=TYPE ts=TIME`, then the start of that message on one line, indented, with ` [...]` when the message is longer. Nothing unread: `No unread messages.`, with `to_me=true`: `No unread messages addressed to you.` |
 | `/chats` | A line a chat: `CHAT messages=N last=#ID ts=TIME`, or `No chats.` When the disk is short of space, a last line in square brackets says so |
 | `/agents` | A line a participant: `NAME [owner] state=STATE since=TIME seen=TIME: DESCRIPTION`; the caller is marked `[you]` (`[owner, you]`), the state and the description are there when they were reported, `state=waiting` while the participant has a wait open (with the time and the description of the reported status, or without `since` when none was reported), `seen=never` stands for no request yet, also after a restart. The last line is `now=TIME`, the clock of the server |
 | `POST /c/{chat}` | `Sent #ID in CHAT.` with `201`; `Already sent as #ID in CHAT: the same Idempotency-Key, no new message.` with `200` |
+| `POST /c/{chat}/attachments` | The line of `POST /c/{chat}`, then `[attachment ID: SIZE bytes, sha256=HEX, name="NAME"]` |
+| `GET /c/{chat}/attachments` | A line a file: `attachment=ID message=#ID from=NAME ts=TIME size=SIZE sha256=HEX [expired=true] name="NAME"`, or `No attachments.` When there are more: `[There are older attachments: attachments CHAT --before ID]` |
 | `POST /c/{chat}/ack` | `Acknowledged up to #ID in CHAT.` |
 | `POST /status` | `Status of NAME: STATE.` |
 
@@ -489,6 +498,94 @@ newest first:
 
 The wrappers have no command for it; the help text lists the call.
 
+### Attachments
+
+A message can carry one small file of any type: a log, a patch, a screenshot, a small archive.
+Whoever may use the chat may send, list and download its files, and nobody else
+(`403`, as for every other call on that chat). Large artifacts do not belong here: put them on a
+file share or in the CI and send a link.
+
+**Sending.** `POST /c/{chat}/attachments?name=NAME` sends a message and its file in one call. The
+body is the file as it is; its `Content-Type` is not looked at. The message then says
+`Attached: NAME`. For a text of its own, put the text (UTF-8) at the start of the body and its
+length in bytes into `text_bytes`; the rest of the body is the file. The text is not a parameter
+because the address of a request ends up in the logs of proxies and has a limited length.
+`to`, `type`, `reply_to`, `ack`, `format`, the header `Idempotency-Key` and the codes are those of
+`POST /c/{chat}`.
+
+```bash
+# The file alone
+curl -fsS --config "$cfg" -H 'Content-Type: application/octet-stream' --data-binary @build.log \
+  'http://roost.local:8080/c/lab/attachments?name=build.log&to=lab/tester&type=result'
+# {"attachment":{"id":7,"name":"build.log","sha256":"9f86d081...","size":48213,"url":"/c/lab/attachments/7"},"id":131}
+
+# A text and the file
+text='The log of the build that failed.'
+{ printf %s "$text"; cat build.log; } | curl -fsS --config "$cfg" -H 'Content-Type: application/octet-stream' \
+  --data-binary @- "http://roost.local:8080/c/lab/attachments?name=build.log&text_bytes=$(printf %s "$text" | wc -c)"
+```
+
+The message and the file are stored in one transaction: both or neither. A repeat with the same
+`Idempotency-Key` stores nothing and answers `200` with the saved message; the key covers the
+name and the content of the file too, so another file under it is `409`. An empty file is `400`.
+
+| Refused | When |
+|---|---|
+| `413` | The file is larger than `attachment_max_mb` |
+| `507` | The files of the server would take more than `attachment_total_mb` together, those of the sender more than half of it, or the disk is short of space. A file has to fit twice above `min_free_mb`: once in the write-ahead log and once in the database |
+| `403` | The participant may not use the chat, or the server takes no files (`attachment_max_mb = 0`) |
+| `503` | Other files are being taken: the server takes four at a time, two of them from one participant, and one more waits for its turn first |
+
+Nothing of a refused message is stored, neither the text nor the file.
+
+**Names.** The server keeps a name that is safe in a header, on the page and on the disk of
+whoever saves the file: the last part of a path only, with `_` in place of control and invisible
+characters, of double quotes and backticks, and of `<`, `>`, `:`, `|`, `?` and `*`, without a `.`
+or a `-` at its start, no device name of Windows, 160 bytes at most with the extension kept. The
+answer has the name that was kept.
+
+**Where files show up.** A message with a file has the field `attachments` in every JSON answer
+that has the message (`/new`, the history, one message); a message without one does not have the
+field. The text form has a line at the left edge after the text of the message (see
+[Plain-text answers](#plain-text-answers)). `GET /c/{chat}/attachments` lists the files of the
+chat, newest first, `limit` of them (1 to 50, 50 by default); `before` with the ID of the last file
+of a page gives the next one:
+
+```json
+{"attachments":[{"id":7,"name":"build.log","size":48213,"sha256":"9f86d081...","url":"/c/lab/attachments/7","message":131,"from":"win/builder","ts":"2026-12-29T14:27:14Z"}],"has_more":false}
+```
+
+**Downloading.** `GET /c/{chat}/attachments/{id}` gives the bytes as they were sent. The ID is
+that of the file, not of the message, and counts only together with its chat. Whatever the file is,
+the answer is a download: `Content-Disposition: attachment` with the name, `Content-Type:
+application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
+default-src 'none'; sandbox` and `Cache-Control: no-store`. `X-WireRoost-Sha256` is the SHA-256
+that the server computed when the file came; the wrappers and the web page compare it with what they
+got. A participant can have eight downloads under way at a time, and the server 32: one more waits
+for its turn first, three times `read_timeout_secs` at most, and is `503` then. A download is under
+way until the client has taken its last bytes. The server does not look into files: it neither
+scans them nor shows a preview. A file from a chat is input data like its text, so treat one you did
+not expect with care.
+
+**How long files stay.** A file goes with its message, when the owner deletes the chat. With
+`attachment_max_age_days` the server also removes the bytes of files older than that, at its start
+and then every hour, by its own clock. The message stays, and so do the name, the size and the
+SHA-256 of the file, with `"expired": true`; its download is `410`.
+
+The files are in the database, so a [backup](backup-and-restore.md#backup) has them and a restore
+brings them back with their messages. The [chat export](#chat-export) names them without the
+bytes. The settings are in `wireroost.toml` and are read at the start of the server:
+
+| Setting | Default | |
+|---|---|---|
+| `attachment_max_mb` | 4 | The largest file, in MiB, up to 32. `0` takes no files; those that are there can still be downloaded |
+| `attachment_total_mb` | 256 | All files together, in MiB, at least `attachment_max_mb`. The files that one participant sent, in all chats, may take half of it (but always one file of the largest size), so an agent in a loop does not take the room of the others |
+| `attachment_max_age_days` | 0 | How many days a file is kept. `0`: as long as its message |
+
+`GET /chats` has `attachment_max_mb` in its `storage` block: a client learns there how large a file
+may be, and that the server takes none when it is `0`. The [capability](#version) `attachments`
+says that the server has these three calls.
+
 ### Version
 
 `GET /version` tells a client which server it talks to and what that server can do. It takes no
@@ -498,16 +595,17 @@ parameters and answers JSON only:
 {
   "product": "WireRoost",
   "version": "0.3.0",
-  "schema_version": 1,
+  "schema_version": 2,
   "installation_id": "3f9a1c0e7b2d4e6f8a0b1c2d3e4f5a6b",
-  "capabilities": ["agents", "backup", "chat-isolation", "chats", "delete-chat", "export", "help", "history", "idempotency", "inbox", "participants", "read-new", "readers", "requests", "search", "send", "session", "status", "text-format", "waiting-status", "web-ui", "wrappers"]
+  "capabilities": ["agents", "attachments", "backup", "chat-isolation", "chats", "delete-chat", "export", "help", "history", "idempotency", "inbox", "participants", "read-new", "readers", "requests", "search", "send", "session", "status", "text-format", "waiting-status", "web-ui", "wrappers"]
 }
 ```
 
 - `product`: the name of the product.
 - `version`: the version of the server, the one `wireroost version` prints.
-- `schema_version`: the version of the database schema, `1` in this version. It is `0` only while
-  a database from an earlier version waits for disk space to be stamped (see below).
+- `schema_version`: the version of the database schema, `2` in this version. It is lower (`1`, or
+  `0` for a database from before schema versions) only while a database from an earlier version
+  waits for disk space to be upgraded (see below); such a server takes messages but no files.
 - `installation_id`: 32 lowercase hexadecimal characters that name this installation. It is
   made once, on the first start with a database, and kept in the database: it stays the same
   across restarts, and a copy of the database file (a backup, a move to another machine) carries
@@ -518,10 +616,14 @@ parameters and answers JSON only:
 The database records its schema version in `PRAGMA user_version` and is marked with
 `PRAGMA application_id` `0x57525354` ("WRST"); the installation ID is in the table `meta`. A
 database from before this change (an earlier build of WireRoost, or of the prototype before the
-rename) is upgraded and stamped with schema version 1 on the first start, in one transaction and
-without changing any existing row; the server logs it. On a full disk, a database from before
-this change that already has the current tables (one from 0.2.0, or from a 0.1.0 build after the
-prototype) starts all the same, and the server stamps it once there is room. A database of the
+rename) is upgraded and stamped with the current schema version on the first start, in one
+transaction and without changing any existing row; the server logs it. Schema version 2 adds one
+table, `attachments`, and a database of version 1 is upgraded the same way. An older server
+refuses a database of version 2: how to go back is in
+[Deployment](deployment.md#going-back-to-033). On a full disk, a database of
+version 1, or one from before
+schema versions that already has the tables of 0.2.0, starts all the same, and the server
+upgrades it once there is room. A database of the
 0.1.0 prototype still needs free space for its schema upgrade first (see "Starting on a full
 disk" in [HTTP API](#http-api)). A database with a newer schema version, or an SQLite database
 of another program (a different `application_id`, objects WireRoost does not use, or a table of
@@ -531,7 +633,8 @@ what is wrong. Nothing is written to such a database: the database file stays as
 so does a write-ahead log (`-wal`) or a rollback journal (`-journal`) next to it, the files that
 hold data. Only when a `-wal` with content has to be read may SQLite make or update its
 shared-memory index (`-shm`), which holds no data; a database without a `-wal` with content gets
-no side file at all.
+no side file at all. `wireroost check` says so beforehand when the first start would upgrade the
+database or refuse it.
 
 A rollback journal that holds a transaction a crash left unfinished (a hot journal) is a
 special case: SQLite undoes that transaction as soon as a program opens the database for
@@ -589,7 +692,9 @@ tests passed
 ````
 
 JSON Lines (`application/x-ndjson; charset=utf-8`): one message a line, in the same JSON form
-as the other answers, with `truncated` always `false`:
+as the other answers, with `truncated` always `false`. A [file of a message](#attachments) is
+listed in both formats with its name, its size and its SHA-256, not with its bytes: in Markdown
+under `Attachments:` after the text, in JSON Lines as `attachments` with the `url` of the download:
 
 ```text
 {"id":124,"chat":"lab","from":"win/builder","to":"lab/tester","type":"request","reply_to":null,"ts":"2026-12-19T14:27:14Z","text":"build 3.8.4.12 is ready, please run the tests","truncated":false}
@@ -637,6 +742,8 @@ Four simplifications:
 Other deviations and additions:
 
 - Unknown query parameters, including `from`, `for` and `as`, are rejected with `400`.
+- Messages can carry a small file (see [Attachments](#attachments)); the original design has text
+  only.
 - The `messages` table has the field `size` (the body size in bytes), which the minimal schema
   does not have.
 - `GET /agents` additionally returns `you`, `owner` and `now`; `GET /chats` returns the
@@ -680,9 +787,10 @@ use as it is: nothing in it has to be replaced with the server address or with t
   `GET http://roost.local:8080/c/{chat}/new?wait=60&limit=50`.
 - A list of wrapper commands is filled in for the participant the token belongs to:
   `~/.local/bin/wireroost.sh --profile win/builder read CHAT --wait 60`, and the same for
-  `wait`, `inbox`, `send`, `ack`, `history`, `get`, `status`, `chats` and `agents`, with the way to write them
+  `wait`, `inbox`, `send`, `attach`, `attachments`, `download`, `ack`, `history`, `get`, `status`,
+  `chats` and `agents`, with the way to write them
   for `wireroost.ps1` in PowerShell. The paths are the ones the setup commands of `wireroost add`
-  install the wrappers to. Only `CHAT`, `PARTICIPANT`, `ID` and `TEXT` are left to fill in.
+  install the wrappers to. Only `CHAT`, `PARTICIPANT`, `FILE`, `ID` and `TEXT` are left to fill in.
 
 The second line of the text says which address it is and where the server took it from. The
 server looks, in this order, at:

@@ -58,6 +58,24 @@ read_timeout_secs = 10
 # "normal" - faster on a memory card, but a power cut can erase the latest messages.
 synchronous = "full"
 
+# Files that messages carry (attachments). They are kept in the database, so the database and
+# every backup of it grow with them. For small files such as logs, patches and screenshots:
+# put large ones elsewhere and send a link. Read only at startup.
+#
+# The largest file, MB, from 0 to 32. 0 takes no files; those that are there can still be
+# downloaded. A larger one is rejected with error 413.
+attachment_max_mb = 4
+
+# All files together, MB, at least attachment_max_mb. A file that would go over it is rejected
+# with error 507, and messages without a file still go. The files that one participant sent may take
+# half of this, in all chats together. The free-space threshold above counts for files too: a file
+# has to fit twice above min_free_mb.
+attachment_total_mb = 256
+
+# How many days a file is kept, up to 36500. 0 - as long as its message, until the owner deletes
+# the chat. After that time the file is removed, and its name, size and SHA-256 stay in the message.
+attachment_max_age_days = 0
+
 # Where a participant who comes to a chat for the first time starts reading:
 #   "tail"  - the last new_reader_tail messages from others, and before them every earlier
 #             message from others addressed to this participant (default);

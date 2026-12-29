@@ -10,13 +10,14 @@
 
 ## Backup
 
-A backup is one SQLite file: a consistent copy of the whole database (messages, read
-positions, statuses, the records of `Idempotency-Key`, the schema version and the
-`installation_id`), with no `-wal` or `-shm` next to it. The configuration `wireroost.toml` is
-not in it (see [Restore](#restore)), and neither is the file next to the database with the
-[participants managed on the web page](participants.md#participants-managed-on-the-web-page):
-`participants.toml` for `wireroost.db`, `NAME.participants.toml` for a database `NAME`. Copy both
-separately. They hold token hashes, not tokens.
+A backup is one SQLite file: a consistent copy of the whole database (messages, their
+[files](http-api.md#attachments), read positions, statuses, the records of `Idempotency-Key`, the
+schema version and the `installation_id`), with no `-wal` or `-shm` next to it. The configuration
+`wireroost.toml` is not in it (see [Restore](#restore)), and neither is the file next to the
+database with the [participants managed on the web
+page](participants.md#participants-managed-on-the-web-page): `participants.toml` for
+`wireroost.db`, `NAME.participants.toml` for a database `NAME`. Copy both separately. They hold
+token hashes, not tokens.
 
 **While the server runs**, the owner downloads one:
 
@@ -58,7 +59,7 @@ in the log.
 ```bash
 sudo install -d -m 700 -o wireroost -g wireroost /var/backups/wireroost
 sudo -u wireroost wireroost backup --config /etc/wireroost/wireroost.toml /var/backups/wireroost/2026-12-21.db
-# Backup written to /var/backups/wireroost/2026-12-21.db (49152 bytes, schema version 1, installation 3f9a1c0e...)
+# Backup written to /var/backups/wireroost/2026-12-21.db (49152 bytes, schema version 2, installation 3f9a1c0e...)
 ```
 
 `wireroost backup` finds the database through `db_path` and only reads it. It works on a stopped
@@ -94,8 +95,11 @@ installs, so the standalone check refuses it and says why.
 
 ```bash
 wireroost check-db --standalone wireroost-3f9a1c0e-20261221T100000Z.db
-# OK: wireroost-3f9a1c0e-20261221T100000Z.db is a standalone WireRoost database file (schema version 1, installation 3f9a1c0e..., 812 messages in 9 chats)
+# OK: wireroost-3f9a1c0e-20261221T100000Z.db is a standalone WireRoost database file (schema version 2, installation 3f9a1c0e..., 812 messages in 9 chats, 14 attachments)
 ```
+
+The number of attachments is there when the database has any. A backup of an earlier schema version
+is accepted too, with a note that the server upgrades it on its first start.
 
 On a problem it prints `wireroost: PATH: REASON` and exits with code 1.
 

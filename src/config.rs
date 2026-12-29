@@ -1,5 +1,6 @@
 //! Local configuration: address, database, participants and their token hashes.
 
+use crate::attachment::{Limits, MIB};
 use crate::names::{COMMAND, DEFAULT_CONFIG, DEFAULT_DB};
 use crate::util::{valid_chat_pattern, valid_participant};
 use serde::Deserialize;
@@ -70,6 +71,15 @@ pub struct Config {
     /// Write durability on power loss: `full` (the default) or `normal`.
     #[serde(default = "default_synchronous")]
     pub synchronous: Synchronous,
+    /// The largest file a message may carry, in MB; 0 takes no files.
+    #[serde(default = "default_attachment_max")]
+    pub attachment_max_mb: u64,
+    /// All the files the server keeps, together, in MB.
+    #[serde(default = "default_attachment_total")]
+    pub attachment_total_mb: u64,
+    /// How many days a file is kept; 0 for as long as its message.
+    #[serde(default)]
+    pub attachment_max_age_days: u64,
     #[serde(default)]
     pub participants: Vec<Participant>,
 }
@@ -206,6 +216,21 @@ fn default_synchronous() -> Synchronous {
     Synchronous::Full
 }
 
+fn default_attachment_max() -> u64 {
+    4
+}
+fn default_attachment_total() -> u64 {
+    256
+}
+
+/// The largest `attachment_max_mb`. A file is in memory as a whole while the
+/// server takes it and is written in one transaction, and a backup copies
+/// every file: this is for small ones.
+pub const MAX_ATTACHMENT_MB: u64 = 32;
+
+/// The largest `attachment_max_age_days`: a hundred years.
+const MAX_ATTACHMENT_AGE_DAYS: u64 = 36_500;
+
 /// The smallest `min_free_mb` that keeps the disk from running out: the
 /// threshold is checked before a message is written, and one message of the
 /// largest size takes several megabytes for a moment, in the write-ahead log
@@ -224,6 +249,18 @@ impl Config {
                 self.min_free_mb
             )
         })
+    }
+
+    /// The limits for the files of messages.
+    pub fn attachment_limits(&self) -> Limits {
+        let max_file = self.attachment_max_mb.saturating_mul(MIB);
+        let total = self.attachment_total_mb.saturating_mul(MIB);
+        Limits {
+            max_file,
+            total,
+            total_of_one: (total / 2).max(max_file),
+            max_age_days: self.attachment_max_age_days,
+        }
     }
 
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -327,6 +364,18 @@ impl Config {
             "read_timeout_secs",
         );
         note(self.synchronous != new.synchronous, "synchronous");
+        note(
+            self.attachment_max_mb != new.attachment_max_mb,
+            "attachment_max_mb",
+        );
+        note(
+            self.attachment_total_mb != new.attachment_total_mb,
+            "attachment_total_mb",
+        );
+        note(
+            self.attachment_max_age_days != new.attachment_max_age_days,
+            "attachment_max_age_days",
+        );
         changed
     }
 
@@ -340,6 +389,24 @@ impl Config {
         }
         if self.read_timeout_secs == 0 || self.read_timeout_secs > 300 {
             return Err("read_timeout_secs must be from 1 to 300".into());
+        }
+        if self.attachment_max_mb > MAX_ATTACHMENT_MB {
+            return Err(format!(
+                "attachment_max_mb must be from 0 to {MAX_ATTACHMENT_MB} (0 takes no files)"
+            ));
+        }
+        if self.attachment_total_mb < self.attachment_max_mb {
+            return Err(format!(
+                "attachment_total_mb = {} is less than attachment_max_mb = {}: the largest file \
+                 allowed would never fit",
+                self.attachment_total_mb, self.attachment_max_mb
+            ));
+        }
+        if self.attachment_max_age_days > MAX_ATTACHMENT_AGE_DAYS {
+            return Err(format!(
+                "attachment_max_age_days must be from 0 to {MAX_ATTACHMENT_AGE_DAYS} \
+                 (0 keeps a file as long as its message)"
+            ));
         }
         check_participants(&mut self.participants)?;
         if !self.participants.iter().any(|p| p.owner) {
@@ -622,6 +689,7 @@ mod tests {
         assert!(running.restart_only_changes(&explicit).is_empty());
         let moved = format!(
             "listen = \"127.0.0.1:9000\"\ndb_path = \"/var/lib/wireroost/a.db\"\nmin_free_mb = 5\n\
+             attachment_max_mb = 1\nattachment_total_mb = 2\nattachment_max_age_days = 3\n\
              new_reader_start = \"end\"\nnew_reader_tail = 7\nread_timeout_secs = 3\nsynchronous = \"normal\"\n{more_people}"
         );
         let moved = Config::parse(&moved, path).unwrap();
@@ -634,7 +702,10 @@ mod tests {
                 "new_reader_start",
                 "new_reader_tail",
                 "read_timeout_secs",
-                "synchronous"
+                "synchronous",
+                "attachment_max_mb",
+                "attachment_total_mb",
+                "attachment_max_age_days"
             ]
         );
     }
@@ -693,6 +764,60 @@ mod tests {
             hash_of("one")
         );
         Config::parse(&text, Path::new(path))
+    }
+
+    #[test]
+    fn attachment_limits_have_defaults_and_bounds() {
+        let path = "/etc/wireroost/wireroost.toml";
+        let limits = |settings: &str| with_settings(settings, path).map(|c| c.attachment_limits());
+        assert_eq!(
+            limits(""),
+            Ok(Limits {
+                max_file: 4 * MIB,
+                total: 256 * MIB,
+                total_of_one: 128 * MIB,
+                max_age_days: 0
+            })
+        );
+        // The largest file has room in the part of one participant.
+        let small = limits("attachment_max_mb = 4\nattachment_total_mb = 5").unwrap();
+        assert_eq!((small.total, small.total_of_one), (5 * MIB, 4 * MIB));
+        // The example names the defaults.
+        let example = include_str!("../wireroost.example.toml");
+        for line in [
+            "\nattachment_max_mb = 4\n",
+            "\nattachment_total_mb = 256\n",
+            "\nattachment_max_age_days = 0\n",
+        ] {
+            assert!(example.contains(line), "{line}");
+        }
+        for good in [
+            "attachment_max_mb = 0",
+            "attachment_max_mb = 0\nattachment_total_mb = 0",
+            "attachment_max_mb = 32\nattachment_total_mb = 32",
+            "attachment_max_age_days = 36500",
+        ] {
+            assert!(limits(good).is_ok(), "{good}");
+        }
+        for (bad, says) in [
+            (
+                "attachment_max_mb = 33",
+                "attachment_max_mb must be from 0 to 32",
+            ),
+            (
+                "attachment_total_mb = 3",
+                "attachment_total_mb = 3 is less than attachment_max_mb = 4",
+            ),
+            (
+                "attachment_max_age_days = 36501",
+                "attachment_max_age_days must be from 0 to 36500",
+            ),
+            ("attachment_max_mb = -1", "error in"),
+            ("attachment_max_mb = 1.5", "error in"),
+        ] {
+            let e = limits(bad).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
     }
 
     #[test]
