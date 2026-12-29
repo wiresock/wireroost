@@ -16,7 +16,7 @@ python3 tests/acceptance.py target/release/wireroost --no-skip   # the same; a s
 ```
 
 `tests/acceptance.py` starts the server on a free port with a temporary configuration and goes
-through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 93
+through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 94
 more checks: a new participant and the `skipped` field (requests addressed to a newcomer long
 before the tail come first, page by page, with the inbox in agreement; `start_at=end` passes
 over them; a participant who waited in an empty chat keeps that position across a server
@@ -40,7 +40,8 @@ backup is there afterwards, or the server refuses to start, and it never makes a
 without a text and shown where the message is; the same bytes in a download, always as an attachment
 of a neutral type whatever name and content were sent; a repeat with the same key; no way to a file
 of a chat the participant may not use; a file of exactly the largest size and one byte more, with and
-without a declared length; the total limit; a chat deleted with its files; a backup that has them; a
+without a declared length; the total limit and that of one participant; uploads that hang and that are
+broken off; a chat deleted with its files, also during a download of one; a backup that has them; a
 database of schema version 1 upgraded and taken back with the statements of
 [Deployment](deployment.md#going-back-to-033); files removed for their age), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
 the preview, that it acknowledges nothing, bad parameters) and its wait (a message in a chat

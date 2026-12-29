@@ -170,6 +170,12 @@ impl Db {
         self.tx.closed().await;
     }
 
+    /// How many operations wait for the database thread: for unit tests only.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     /// Runs an operation on the database thread.
     pub async fn call<T, F>(&self, f: F) -> Result<T, ApiError>
     where

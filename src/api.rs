@@ -241,8 +241,8 @@ pub struct AppState {
     backing_up: Arc<AtomicBool>,
     /// What the configuration allows for the files of messages.
     attachments: crate::attachment::Limits,
-    /// The turns there are for taking a file (`attachments::UPLOADS`).
-    uploads: Arc<tokio::sync::Semaphore>,
+    /// The turns there are for taking a file.
+    uploads: attachments::Uploads,
     /// A pause between an empty fetch and the start of the wait: for unit tests only.
     #[cfg(test)]
     test_delay: Option<Duration>,
@@ -329,7 +329,7 @@ impl AppState {
             search_budget: db::SEARCH_BUDGET,
             backing_up: Arc::new(AtomicBool::new(false)),
             attachments: cfg.attachment_limits(),
-            uploads: Arc::new(tokio::sync::Semaphore::new(attachments::UPLOADS)),
+            uploads: attachments::Uploads::new(),
             #[cfg(test)]
             test_delay: None,
             #[cfg(test)]

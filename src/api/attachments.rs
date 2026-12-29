@@ -12,10 +12,76 @@ use axum::http::header::EXPECT;
 use hyper::body::Body as _;
 use std::pin::Pin;
 use std::task::Poll;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How many files the server takes at a time. Each one is in memory as a
 /// whole until it is stored; one more waits its turn.
 pub(super) const UPLOADS: usize = 4;
+
+/// How many of them one participant may send. Uploads that hang (a machine
+/// that went to sleep, a broken network) hold their turns until their time is
+/// over; with this they leave turns to everybody else.
+const UPLOADS_OF_ONE: usize = 2;
+
+/// The turns to send a file: those of the server and those of each participant.
+pub(super) struct Uploads {
+    all: Arc<Semaphore>,
+    /// By name; only of participants who are sending or waiting to.
+    of: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+/// A turn to send a file. It stands for the memory the file takes, so it goes
+/// wherever the bytes go, to the thread that hashes them and through the queue
+/// of the database, and ends with them. The request may be gone long before:
+/// a client that hangs up drops the handler, not the work it has handed on.
+struct Turn {
+    _own: OwnedSemaphorePermit,
+    _all: OwnedSemaphorePermit,
+}
+
+impl Uploads {
+    pub(super) fn new() -> Uploads {
+        Uploads {
+            all: Arc::new(Semaphore::new(UPLOADS)),
+            of: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// How many turns are free: for unit tests only.
+    #[cfg(test)]
+    pub(super) fn free(&self) -> usize {
+        self.all.available_permits()
+    }
+
+    /// Waits for a turn of the participant `name`, for `limit` at most.
+    async fn turn(&self, name: &str, limit: Duration) -> Result<Turn, ApiError> {
+        let until = tokio::time::Instant::now() + limit;
+        let own = {
+            let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
+            // A turn and a wait for one hold the semaphore too.
+            of.retain(|_, turns| Arc::strong_count(turns) > 1);
+            of.entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(UPLOADS_OF_ONE)))
+                .clone()
+        };
+        // First the participant's own: whoever waits for that one must not
+        // hold a turn that somebody else could use.
+        let own = tokio::time::timeout_at(until, own.acquire_owned()).await;
+        let Ok(Ok(_own)) = own else {
+            return Err(ApiError::unavailable(format!(
+                "participant '{name}' is sending {UPLOADS_OF_ONE} files already, which is the \
+                 most at a time: try again when one of them has ended"
+            )));
+        };
+        let all = tokio::time::timeout_at(until, self.all.clone().acquire_owned()).await;
+        let Ok(Ok(_all)) = all else {
+            return Err(ApiError::unavailable(
+                "the server is taking other files, try again later",
+            ));
+        };
+        Ok(Turn { _own, _all })
+    }
+}
 
 /// What a slow client gets on top of the time for the body of any request:
 /// a second for every so many bytes that may come.
@@ -208,18 +274,19 @@ pub(super) async fn upload(
             return Err(e);
         }
     };
-    // Held until the file is stored: that long it is in memory.
-    let turn = tokio::time::timeout(app.body_timeout, app.uploads.clone().acquire_owned()).await;
-    let Ok(Ok(_turn)) = turn else {
-        discard(&mut body, &headers, app.body_timeout).await;
-        return Err(ApiError::unavailable(
-            "the server is taking other files, try again later",
-        ));
+    let turn = match app.uploads.turn(&me.name, app.body_timeout).await {
+        Ok(turn) => turn,
+        Err(e) => {
+            discard(&mut body, &headers, app.body_timeout).await;
+            return Err(e);
+        }
     };
     let limit = app.body_timeout + Duration::from_secs(up.most / SLOWEST_UPLOAD);
     let mut data = match tokio::time::timeout(limit, read_body(&mut body, up.most)).await {
         Ok(Ok(data)) => data,
         Ok(Err(NotRead::TooLarge)) => {
+            // Nothing of it is in memory any more.
+            drop(turn);
             discard(&mut body, &headers, app.body_timeout).await;
             return Err(file_too_large(&app.attachments));
         }
@@ -259,9 +326,10 @@ pub(super) async fn upload(
         return Err(ApiError::bad_request("the file is empty: nothing was sent"));
     }
     // Hashing a large file takes a while on a small machine: not on a thread
-    // that serves the other connections.
-    let hashed = tokio::task::spawn_blocking(move || (sha256_hex(&data), data)).await;
-    let (sha256, data) = hashed.map_err(|e| {
+    // that serves the other connections. The turn goes along with the bytes,
+    // here and to the database: neither ends with this request.
+    let hashed = tokio::task::spawn_blocking(move || (sha256_hex(&data), data, turn)).await;
+    let (sha256, data, turn) = hashed.map_err(|e| {
         tracing::error!(error = %e, "could not hash an attachment");
         ApiError::unavailable("temporary error, try again later")
     })?;
@@ -290,7 +358,10 @@ pub(super) async fn upload(
     let (id, repeat, files) = app
         .db
         .call(move |conn| {
-            let (id, repeat) = match db::post(conn, msg)? {
+            let posted = db::post(conn, msg);
+            // The bytes are gone with the message, stored or refused.
+            drop(turn);
+            let (id, repeat) = match posted? {
                 PostOutcome::Created(id) => {
                     notify();
                     (id, false)

@@ -1810,6 +1810,56 @@ def e_attachment_limits(srv):
         own.write_config()
 
 
+@scenario("Attachments and clients that do not behave: uploads of one participant that hang leave turns to the others, "
+          "and uploads that are broken off free theirs; a chat deleted during a download of its file cuts the download "
+          "off, and the log has no error about it")
+def e_attachment_interrupted(srv):
+    with OwnServer(srv, "attachment-interrupted", attachment_max_mb=32) as own:
+        alice, builder, lab = own.client("alice"), own.client("win/builder"), own.client("lab/tester")
+        hung = []
+        try:
+            for _ in range(4):
+                s = socket.create_connection(("127.0.0.1", own.port), timeout=60)
+                hung.append(s)
+                s.sendall((f"POST /c/ai-hung/attachments?name=x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {builder.token}\r\n"
+                           "Content-Length: 1000\r\n\r\nthe beginning").encode())
+            time.sleep(0.5)
+            for i in range(3):
+                begun = time.time()
+                status, data = attach(lab, "ai-hung", "mine.bin", b"mine")
+                assert status == 201 and time.time() - begun < 5, (status, data, time.time() - begun)
+        finally:
+            for s in hung:
+                s.close()
+        begun = time.time()
+        status, data = attach(builder, "ai-hung", "after.bin", b"after")
+        assert status == 201 and time.time() - begun < 5, (status, data, time.time() - begun)
+
+        # Far more than the buffers between the server and a client that reads slowly take.
+        size = 24 * 1024 * 1024
+        status, sent = attach(lab, "ai-cut", "large.bin", secrets.token_bytes(size))
+        assert status == 201, (status, sent)
+        s = socket.socket()
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(60)
+            s.connect(("127.0.0.1", own.port))
+            s.sendall(f"GET {sent['attachment']['url']} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {lab.token}\r\n\r\n".encode())
+            got = len(s.recv(1024))
+            assert alice.json("DELETE", "/c/ai-cut") == (200, {"deleted": 1})
+            try:
+                while part := s.recv(1 << 20):
+                    got += len(part)
+            except ConnectionResetError:
+                pass
+            assert 0 < got < size, got
+        finally:
+            s.close()
+        with open(own.log_path, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        assert "a file was removed during its download" in log and " ERROR " not in log and " WARN " not in log, log[-3000:]
+
+
 @scenario("Attachments in the database: a backup of a running server has the files, and a server on the copy gives the "
           "same bytes; a database of schema version 1 is announced by check and upgraded at the first start with "
           "its messages kept; the statements of docs/deployment.md take it back to version 1; files older than "

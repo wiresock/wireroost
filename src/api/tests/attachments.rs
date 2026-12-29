@@ -558,3 +558,108 @@ async fn files_with_the_cookie_only_from_the_page() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Keeps the database thread busy until the sender it returns is dropped.
+async fn busy_database(app: &App) -> std::sync::mpsc::Sender<()> {
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let (begin, begun) = tokio::sync::oneshot::channel();
+    let db = app.db.clone();
+    tokio::spawn(async move {
+        db.call(move |_| {
+            begin.send(()).ok();
+            ended.recv().ok();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    begun.await.unwrap();
+    end
+}
+
+/// Waits until something holds.
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if holds() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("did not happen in time: {what}");
+}
+
+/// A client that hangs up ends its request, not the work that was handed on:
+/// the bytes of its file still wait for the database. They keep their turns
+/// until they are gone, so hanging up again and again does not fill the
+/// memory of the server.
+#[tokio::test]
+async fn an_upload_keeps_its_turn_while_its_bytes_wait_for_the_database() {
+    let settings = "read_timeout_secs = 1";
+    let (svc, app, dir) = service_with_settings("files-hung-up", settings, Duration::ZERO);
+    let busy = busy_database(&app).await;
+    for (i, token) in [LAB, BUILDER, LAB, BUILDER].into_iter().enumerate() {
+        let req = upload_with("/c/lab/attachments?name=a", token, &[], pattern(1000));
+        let svc = svc.clone();
+        let call = tokio::spawn(async move { svc.call(req).await.map(|_| ()) });
+        until("the file is queued", || app.db.queued() == i + 1).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert_eq!(app.uploads.free(), 3 - i, "after {} hung up", i + 1);
+    }
+    // No turn is left for a fifth, whoever it is, and nothing more is queued.
+    for token in [LAB, BUILDER] {
+        let req = upload_with("/c/lab/attachments?name=b", token, &[], pattern(1000));
+        let (status, text) = error_text(&svc, req).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    }
+    assert_eq!(app.db.queued(), 4);
+    // The database goes on: what was handed over is stored, and the turns are free.
+    drop(busy);
+    until("the turns are free again", || app.uploads.free() == 4).await;
+    assert_eq!(written(&app).await, (4, 4));
+    let (status, answer) = upload(&svc, "/c/lab/attachments?name=c", LAB, pattern(10)).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Uploads of one participant that never end leave turns to the others.
+#[tokio::test]
+async fn hung_uploads_of_one_participant_do_not_stop_the_others() {
+    let settings = "read_timeout_secs = 1";
+    let (svc, app, dir) = service_with_settings("files-hung", settings, Duration::ZERO);
+    let mut gates = Vec::new();
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        let (body, gate) = slow_body(b"first ", b"second");
+        gates.push(gate);
+        let req = upload_with("/c/lab/attachments?name=hung", BUILDER, &[], body);
+        let svc = svc.clone();
+        calls.push(tokio::spawn(async move { svc.call(req).await.unwrap() }));
+    }
+    until("two of them have a turn", || app.uploads.free() == 2).await;
+    let theirs = upload(&svc, "/c/lab/attachments?name=mine", LAB, pattern(10));
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(1), theirs)
+        .await
+        .expect("no wait for the turns of somebody else");
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    // The other two of the same participant are told why.
+    gates.drain(2..).for_each(drop);
+    for call in calls.drain(2..) {
+        let (status, text) = error_of(call.await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            text,
+            "participant 'win/builder' is sending 2 files already, which is the most at a time: \
+             try again when one of them has ended"
+        );
+    }
+    // A turn ends with its request, and nothing is kept of who had one.
+    for gate in gates {
+        gate.send(()).unwrap();
+    }
+    for call in calls {
+        assert_eq!(call.await.unwrap().status(), StatusCode::CREATED);
+    }
+    assert_eq!(app.uploads.free(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
