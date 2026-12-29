@@ -1898,8 +1898,13 @@ def e_attachment_storage(srv):
         history = lab.history("as-one")[1]["messages"]
         own.stop()
         with open(os.path.join(ROOT, "docs", "deployment.md"), encoding="utf-8") as f:
-            back = "DROP TABLE attachments; PRAGMA user_version = 1;"
-            assert back in f.read(), "docs/deployment.md has the statements"
+            back, doc = "DROP TABLE attachments; PRAGMA user_version = 1;", f.read()
+        assert back in doc, "docs/deployment.md has the statements"
+        # The backup for the way back is made when no more messages come.
+        steps = doc[doc.index("## Upgrading from 0.3.3"):doc.index("### Going back to 0.3.3")]
+        order = [steps.index(s) for s in ("systemctl stop wireroost\n", "wireroost backup ", "check-db --standalone", "sudo install -m 755",
+                                          "wireroost check ", "systemctl start wireroost\n")]
+        assert order == sorted(order), order
         con = sqlite3.connect(db)
         con.executescript(back)
         con.close()

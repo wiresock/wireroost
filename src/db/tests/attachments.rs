@@ -627,6 +627,64 @@ fn check_tells_what_a_start_will_do_to_the_database() {
     assert!(schema_remark(&newer).unwrap().contains("schema version 3"));
 }
 
+/// The version is that of the last transaction, also when it is only in the
+/// write-ahead log, as it is while a server runs.
+#[test]
+fn check_reads_the_version_next_to_a_running_server() {
+    let old = Some("from schema version 1 to 2");
+    let db = populated();
+    let path = db.path();
+    let log = with_suffix(&path, "-wal");
+    let look = |db: &TestDb, in_log: bool, says: Option<&str>| {
+        let before = (file_sha(&path), file_sha(&log));
+        let said = schema_remark(&path);
+        assert_eq!((file_sha(&path), file_sha(&log)), before);
+        assert_ne!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(first_page_in_log(&log).unwrap().is_some(), in_log);
+        match says {
+            Some(words) => assert!(said.as_deref().unwrap_or("").contains(words), "{said:?}"),
+            None => assert_eq!(said, None),
+        }
+        // SQLite itself sees the same.
+        let version = rows(&db.conn, "PRAGMA user_version");
+        assert_eq!(format!("{version:?}").contains('1'), says == old);
+    };
+    db.conn
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    // The change to version 1 is in the log alone; the file has version 2.
+    db.conn.execute_batch(TO_V1).unwrap();
+    look(&db, true, old);
+    // Not what a transaction that was not finished wrote.
+    db.conn
+        .execute_batch(
+            "PRAGMA cache_size = 1; PRAGMA cache_spill = 1; BEGIN; PRAGMA user_version = 3;
+             CREATE TABLE filler (x); INSERT INTO filler
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+             SELECT randomblob(3000) FROM n;",
+        )
+        .unwrap();
+    assert!(
+        std::fs::metadata(&log).unwrap().len() > 500_000,
+        "the transaction has spilled into the log"
+    );
+    let said = schema_remark(&path);
+    assert!(said.unwrap().contains("from schema version 1 to 2"));
+    db.conn.execute_batch("ROLLBACK;").unwrap();
+    // Version 1 is in the file, and the log begins anew over the old one:
+    // 0.3.3 at work. Its first transaction does not touch the first page.
+    db.conn
+        .execute_batch("PRAGMA wal_checkpoint(RESTART); UPDATE cursors SET skipped = skipped + 1;")
+        .unwrap();
+    look(&db, false, old);
+    // The upgrade is in the log alone.
+    db.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    db.conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+    look(&db, true, None);
+}
+
 #[test]
 fn the_queries_use_the_indexes() {
     let mut db = TestDb::open(Synchronous::Normal);

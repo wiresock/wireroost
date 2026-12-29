@@ -145,10 +145,12 @@ Messages can carry [small files](http-api.md#attachments). They are kept in the 
 table of their own, so **the schema version becomes 2 on the first start, and 0.3.3 does not open
 the database after that**. The upgrade is one transaction that adds an empty table; no message,
 position or status changes, and it takes a moment whatever the size of the database. For the
-service of [`deploy/wireroost.service`](../deploy/wireroost.service):
+service of [`deploy/wireroost.service`](../deploy/wireroost.service), with the backup made after
+the stop, so that it has every message the old version took:
 
 ```bash
-# 1. A backup, the configuration and the old binary, for a way back
+# 1. Stop the server. Then a backup, the configuration and the old binary, for a way back
+sudo systemctl stop wireroost
 sudo install -d -m 700 -o wireroost -g wireroost /var/backups/wireroost
 sudo -u wireroost wireroost backup --config /etc/wireroost/wireroost.toml /var/backups/wireroost/before-schema-2.db
 sudo -u wireroost wireroost check-db --standalone /var/backups/wireroost/before-schema-2.db   # must print OK
@@ -156,12 +158,15 @@ sudo cp -p /etc/wireroost/wireroost.toml /var/backups/wireroost/
 sudo cp -p /usr/local/bin/wireroost /usr/local/bin/wireroost-0.3.3
 
 # 2. The new binary. check warns that the first start upgrades the database
-sudo systemctl stop wireroost
 sudo install -m 755 target/release/wireroost /usr/local/bin/wireroost
 sudo -u wireroost wireroost check --config /etc/wireroost/wireroost.toml
 sudo systemctl start wireroost
 curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" http://<server>:8080/version   # "schema_version": 2
 ```
+
+If the backup fails or `check-db` does not print OK, `sudo systemctl start wireroost` goes on with
+the old version and nothing has changed. `check` of the new version can be run before all this too,
+from any path and next to the running 0.3.3: it says the same about the upgrade and touches nothing.
 
 On a disk that is short of space the server starts without the upgrade, takes no files meanwhile
 and does it by itself once there is room.

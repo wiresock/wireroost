@@ -4853,21 +4853,24 @@ fn upgrade_note(version: i32) -> String {
 
 /// What `wireroost check` says about the schema version of the database at
 /// `path`: something only when a start with this version would upgrade it or
-/// refuse it. Reads the version where SQLite keeps it in the header of the
-/// file and opens no database, so it makes no side file and disturbs no
-/// server. `None` also when the file cannot be read or is not there yet, and
-/// when a write-ahead log may hold a newer header: a server that ran on it
-/// has upgraded it already.
+/// refuse it. Reads the version where SQLite keeps it, in the first page of
+/// the database, and opens no database, so it makes no side file and disturbs
+/// no server, also one of an earlier version that runs right now. `None` also
+/// when the file cannot be read or is not there yet.
 pub fn schema_remark(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = database_file(path);
-    if std::fs::metadata(with_suffix(&file, "-wal")).is_ok_and(|m| m.len() > 0) {
-        return None;
-    }
-    let mut header = [0u8; 72];
-    std::fs::File::open(&file)
-        .and_then(|mut f| f.read_exact(&mut header))
-        .ok()?;
+    // The write-ahead log has the newer first page, if it has one.
+    let header = match first_page_in_log(&with_suffix(&file, "-wal")) {
+        Ok(Some(header)) => header,
+        _ => {
+            let mut header = PAGE_START;
+            std::fs::File::open(&file)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .ok()?;
+            header
+        }
+    };
     let word = |at: usize| i32::from_be_bytes([0, 1, 2, 3].map(|i| header[at + i]));
     // `user_version` is at byte 60 and `application_id` at byte 68. A
     // database without the mark is not looked into: `serve` says what it is.
@@ -4886,6 +4889,56 @@ pub fn schema_remark(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Room for the start of a page: of the first page of a database, that is the
+/// header up to and with `application_id`.
+const PAGE_START: [u8; 72] = [0; 72];
+
+/// The start of the first page of a database as the last transaction in its
+/// write-ahead log left it; `None` when no transaction there wrote that page.
+///
+/// The log (<https://www.sqlite.org/fileformat2.html#the_write_ahead_log>) is
+/// a header of 32 bytes and then frames: 24 bytes that say which page it is,
+/// and the page. The frames of the log as it is now have the two salts of its
+/// header; the first one with others is left from before the log was begun
+/// anew. A frame counts once a frame that ends a transaction follows it. The
+/// checksums are not looked at: they matter after a power failure in the
+/// middle of a write, and this is a word for the operator, not a recovery.
+fn first_page_in_log(log: &Path) -> std::io::Result<Option<[u8; 72]>> {
+    use std::io::Read;
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    // An error on the way is the end of the log: a server may be writing it.
+    let mut log = std::io::BufReader::new(std::fs::File::open(log)?);
+    let mut header = [0u8; 32];
+    log.read_exact(&mut header)?;
+    let page_size = word(&header, 8);
+    if word(&header, 0) & !1 != 0x377f_0682 || !(512..=65536).contains(&page_size) {
+        return Ok(None);
+    }
+    let (mut written, mut committed) = (None, None);
+    let mut frame = [0u8; 24];
+    while log.read_exact(&mut frame).is_ok() && frame[8..16] == header[16..24] {
+        let mut left = i64::from(page_size);
+        if word(&frame, 0) == 1 {
+            let mut page = PAGE_START;
+            if log.read_exact(&mut page).is_err() {
+                break;
+            }
+            left -= page.len() as i64;
+            written = Some(page);
+        }
+        if log.seek_relative(left).is_err() {
+            break;
+        }
+        // The size of the database, only in the last frame of a transaction.
+        if word(&frame, 4) != 0 {
+            committed = written;
+        }
+    }
+    Ok(committed)
 }
 
 /// The two forms of a chat export.
