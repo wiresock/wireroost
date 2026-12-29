@@ -4018,9 +4018,28 @@ async function until(fn, what, ms = 8000) {
     const get = () => second.querySelector("a").dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true }));
     get();
     await until(() => second.textContent.endsWith(" · Could not download: it is gone"), "the failed download");
+    // One whose bytes are not those with the SHA-256 in the message is not saved. The page works that out by
+    // itself: crypto.subtle is only there over HTTPS.
+    assert.ok(!(w.crypto && w.crypto.subtle), "a page as over plain HTTP");
+    for (const wrong of [Uint8Array.of(0, 255, 10, 12), Uint8Array.of(0, 255, 10), new Uint8Array(0)]) {
+      w.__fetchHook = url => url === m.attachments[0].url ? Promise.resolve(new Response(wrong, { status: 200 })) : undefined;
+      get();
+      await until(() => second.textContent.endsWith("is not the one shown here"), "the damaged download");
+      assert.ok(second.textContent.includes(" · Could not download: the file came damaged and is not saved"), second.textContent);
+      assert.strictEqual(saved.length, 1);
+      w.__fetchHook = () => undefined;
+      second.querySelector("[role=status]").textContent = "";
+    }
     w.__fetchHook = null;
     get();
     await until(() => saved.length === 2 && saved[1].name === "log.bin", "the download after it");
+    // The function that works it out, over lengths around the blocks of SHA-256 and over a large file.
+    const code = html.slice(html.indexOf("  var SHA256_K"), html.indexOf("  // Has the browser save these bytes"));
+    const sha256 = new Function(code + "; return sha256;")();
+    for (const n of [0, 1, 3, 54, 55, 56, 57, 63, 64, 65, 118, 119, 120, 127, 128, 129, 5000003]) {
+      const random = new Uint8Array(require("crypto").randomBytes(n));
+      assert.strictEqual(sha256(random.buffer), sha(random), n + " bytes");
+    }
     w.__fetchHook = (url, init) => (init.method || "GET") === "GET" && pathOf(url) === "/c/" + chat && url.includes("after=")
       ? realFetch(url, init, w).then(r => r.json()).then(page => {
         for (const x of page.messages) for (const f of x.attachments || []) f.expired = true;

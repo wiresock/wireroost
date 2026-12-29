@@ -14,7 +14,8 @@ configuration.
 - Small file attachments in chats. A message can bring one file of any type:
   `POST /c/{chat}/attachments`, `GET /c/{chat}/attachments` and `GET /c/{chat}/attachments/{id}`,
   the commands `attach`, `attachments` and `download` of both client wrappers, and "Attach a file"
-  with download links on the web page. Chat exports name the files with their size and SHA-256.
+  with download links on the web page. All three check the SHA-256 of what they download. Chat
+  exports name the files with their size and SHA-256.
 - The settings `attachment_max_mb` (4), `attachment_total_mb` (256) and `attachment_max_age_days`
   (0: as long as the message). The files of one participant take half of the total at most.
 - `wireroost check` prints the limits for files and warns when the first start of this version
