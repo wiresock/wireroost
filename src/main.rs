@@ -959,11 +959,15 @@ fn wait_for(thread: std::thread::JoinHandle<()>, limit: std::time::Duration) -> 
 /// window) it means that nobody is there any more, and the server must stop
 /// as it always did: left running, it would hold the port with nowhere to
 /// write its log. The two are told apart by looking at the streams: after a
-/// hangup a stream that was a terminal no longer is one.
+/// hangup a stream that was a terminal is `hung_up`.
 ///
 /// One more case: a server that outlived its terminal. A background job with
 /// its log in a file is not signalled when the shell exits, keeps working, and
 /// a SIGHUP it gets later is an operator's again. See `meaning_of_sighup`.
+///
+/// A server under `nohup` is to outlive its terminal in any case. `nohup`
+/// takes all three streams off the terminal on Linux; on macOS it leaves the
+/// standard input there, which says nothing then (see `under_nohup`).
 #[derive(Clone, Copy)]
 struct Terminals {
     stdin: bool,
@@ -972,10 +976,12 @@ struct Terminals {
 }
 
 impl Terminals {
+    /// To be called before the server has a handler for SIGHUP.
     fn at_startup() -> Terminals {
         use std::io::IsTerminal;
+        let input_stays_on_terminal = cfg!(not(target_os = "linux")) && under_nohup();
         Terminals {
-            stdin: std::io::stdin().is_terminal(),
+            stdin: std::io::stdin().is_terminal() && !input_stays_on_terminal,
             stdout: std::io::stdout().is_terminal(),
             stderr: std::io::stderr().is_terminal(),
         }
@@ -988,23 +994,61 @@ impl Terminals {
 
     /// True when a stream that was a terminal at startup has been hung up.
     fn gone(self) -> bool {
-        use std::io::IsTerminal;
-        (self.stdin && !std::io::stdin().is_terminal())
-            || (self.stderr && !std::io::stderr().is_terminal())
+        (self.stdin && hung_up(&std::io::stdin()))
+            || (self.stderr && hung_up(&std::io::stderr()))
             || self.log_gone()
     }
 
     /// True when the log itself went to a terminal that has been hung up:
     /// nothing can be logged any more, and trying to would fail.
     fn log_gone(self) -> bool {
-        use std::io::IsTerminal;
-        self.stdout && !std::io::stdout().is_terminal()
+        self.stdout && hung_up(&std::io::stdout())
     }
 
     /// Says in the log why the server stops, if there still is a log.
     fn log_closed(self) {
         if !self.log_gone() {
             tracing::info!("the terminal the server was started from was closed: stopping");
+        }
+    }
+}
+
+/// Whether the server was started with SIGHUP ignored, which is what `nohup`
+/// does. The handler of the server takes the place of that, so this holds
+/// only until there is one.
+fn under_nohup() -> bool {
+    // SAFETY: `current` is a zeroed struct for the call to fill, and without
+    // a new action the call changes nothing.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Whether a stream that was a terminal has been hung up. On Linux it is no
+/// terminal any more. On macOS it still is one for as long as the shell that
+/// was started in it lives, which is when the SIGHUP comes, and only `poll`
+/// tells of the hangup.
+fn hung_up(stream: &(impl std::io::IsTerminal + std::os::fd::AsRawFd)) -> bool {
+    if !stream.is_terminal() {
+        return true;
+    }
+    // Linux reports a hangup without being asked for it, macOS only along
+    // with something that was asked for.
+    let mut look = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `look` is one pollfd, and a time of 0 means not to wait.
+        let found = unsafe { libc::poll(&mut look, 1, 0) };
+        if found >= 0 {
+            return look.revents & libc::POLLHUP != 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
         }
     }
 }
@@ -1341,6 +1385,41 @@ mod tests {
         assert_eq!(
             meaning_of_sighup(true, true, Some(Duration::from_secs(3600))),
             Sighup::Stop
+        );
+    }
+
+    /// On macOS a terminal that was closed still passes for a terminal, so the
+    /// server took the hangup for a request to reload and went on without it.
+    #[test]
+    fn a_terminal_that_was_closed_is_hung_up() {
+        use std::io::IsTerminal;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (mut master, mut slave): (libc::c_int, libc::c_int) = (-1, -1);
+        // SAFETY: both numbers are written by the call, and the name, the
+        // settings and the size may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the call has just opened both, and nothing else owns them.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let (mut master, slave) = (std::fs::File::from(master), std::fs::File::from(slave));
+        assert!(!hung_up(&slave), "an open terminal");
+        // Something typed that nobody has read yet, an end of file among it.
+        master.write_all(b"text\n\x04").unwrap();
+        assert!(!hung_up(&slave), "an open terminal with input");
+        drop(master);
+        assert!(
+            hung_up(&slave),
+            "a closed terminal (is a terminal: {})",
+            slave.is_terminal()
         );
     }
 

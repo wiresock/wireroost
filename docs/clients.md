@@ -42,8 +42,11 @@ server at that very moment reads the old profile or the new one, never an empty 
 call is not answered `401` for want of a token. Several agents of one
 user share the wrapper and have a profile each, and each of them calls the wrapper with its own
 `--profile NAME`, so their tokens do not mix (see ["Profiles"](#profiles)). In PowerShell on Linux
-or macOS the same command uses the directory `~/.local/share/wireroost` (mode 700) and mode 600
-for the profile, and `wireroost.ps1` looks for profiles there.
+or macOS the same command uses the directory `wireroost` (mode 700) in the folder .NET keeps
+application data in, and mode 600 for the profile, and `wireroost.ps1` looks for profiles there:
+`~/.local/share/wireroost` on Linux (or in `$XDG_DATA_HOME`, when it is set) and
+`~/Library/Application Support/wireroost` on macOS (`~/.local/share/wireroost` with a PowerShell
+older than 7.4).
 
 The wrapper on the machine is replaced only by a file that begins the way the wrapper does. If
 the address in the command is wrong and something else answers there (another web server on a
@@ -130,7 +133,9 @@ when two such files are joined. curl takes a mark at the start of a line for a p
 and what follows depends on the version of curl: the line is dropped, or the whole file is
 refused with an error of curl's own. So the wrappers refuse a profile with the mark at the start
 of the file or of a later line themselves, with exit code 1 and a message that names the line and
-says what to do, also when the profile is given with `WIREROOST_CURL_CONFIG`.
+says what to do, also when the profile is given with `WIREROOST_CURL_CONFIG`. They refuse a profile
+with a zero byte anywhere in the same way, before any request: the versions of bash, PowerShell
+and curl make different things of it. A file saved as UTF-16 is full of them.
 
 The wrapper is told which profile to use, it never picks one itself:
 
