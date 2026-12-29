@@ -50,6 +50,28 @@ NAMES = ["alice", "win/builder", "mac/reviewer", "lab/tester", "mac/new", "mac/a
 OWNER = "alice"
 
 
+def process_running(pid):
+    """Whether a process with this ID is running (one that ended and waits to be collected is not)."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    # There is no /proc on macOS.
+    state = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, timeout=30).stdout.strip()
+    return state != "" and not state.startswith("Z")
+
+
+def unwritable_output():
+    """An open file that takes no output: every write to it fails, as on a full disk. macOS has no
+    /dev/full; there it is a file that is open for reading only."""
+    if os.path.exists("/dev/full"):
+        return open("/dev/full", "w")
+    return open("/dev/null")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -3084,11 +3106,7 @@ class BackgroundJob:
         os.waitpid(shell, 0)
 
     def running(self):
-        try:
-            with open(f"/proc/{self.pid}/stat") as f:
-                return f.read().rsplit(") ", 1)[1][0] != "Z"
-        except OSError:
-            return False
+        return process_running(self.pid)
 
     def log(self):
         with open(self.own.log_path, encoding="utf-8", errors="replace") as f:
@@ -3226,14 +3244,6 @@ class TeePipeline:
             except OSError:
                 return
 
-    @staticmethod
-    def running(pid):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                return f.read().rsplit(") ", 1)[1][0] != "Z"
-        except OSError:
-            return False
-
     def exited(self):
         """True when the server has ended; its wait status is then in `status`."""
         if self.status is None and os.path.exists(self.status_path):
@@ -3255,7 +3265,7 @@ class TeePipeline:
     def kill(self):
         self.close_terminal()
         for pid in (self.pid, self.tee):
-            if self.running(pid):
+            if process_running(pid):
                 os.kill(pid, signal.SIGKILL)
         if self.shell is not None:
             os.waitpid(self.shell, 0)
@@ -3301,10 +3311,10 @@ def e_terminal_tee(srv):
         first = lab.send("tee", "while tee was there")
         assert no_log not in pipe.output, pipe.output
         os.kill(pipe.tee, signal.SIGKILL)
-        wait_until("tee is gone", lambda: not pipe.running(pipe.tee))
+        wait_until("tee is gone", lambda: not process_running(pipe.tee))
         second = lab.send("tee", "after tee was gone")
         wait_until("the server says that it cannot write its log", lambda: no_log in pipe.output)
-        assert pipe.running(pipe.pid) and not pipe.exited(), pipe.output
+        assert process_running(pipe.pid) and not pipe.exited(), pipe.output
         status, data = own.client(OWNER).history("tee")
         assert status == 200 and [m["id"] for m in data["messages"]] == [first, second], (status, data)
         os.kill(pipe.pid, signal.SIGTERM)
@@ -5162,7 +5172,7 @@ def e_wrapper_read(srv, w):
     builder = srv.client("win/builder")
     ids = [builder.send(chat, f"m{i} " + "д" * 100) for i in range(3)]
     # The output did not take the page: there must be no acknowledgement.
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = w.run("lab/tester", "read", chat, stdout=full)
     assert rc == 4 and "is not acknowledged" in err, (rc, err)
     r, wr = os.pipe()
@@ -6273,12 +6283,12 @@ def e_wrapper_errors(srv, w):
     # the command did is done, and a send says so: the message is there, and the key finds its ID.
     for args in (["chats"], ["agents"], ["help"], ["history", chat], ["get", chat, str(spoken)], ["get", chat, str(spoken), "--raw"],
                  ["inbox"], ["ack", chat, str(spoken)], ["status", "idle"]):
-        with open("/dev/full", "w") as full:
+        with unwritable_output() as full:
             rc, out, err = w.run("lab/tester", *args, stdout=full)
         # (wireroost.sh has a line of cat before its own.)
         assert rc == 4 and err.endswith("wireroost: the answer could not be written to the output\n"), (args, rc, err)
         assert err.count("\n") <= 2 and err.count("wireroost:") == 1, (args, err)
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = w.run("lab/tester", "send", chat, "--key", f"w5-full-{w.tag}", "sent, and the answer lost", stdout=full)
     assert rc == 4 and err.endswith("wireroost: the message was sent, but the answer with its ID could not be written to the output\n"
                                     f"wireroost: to repeat this send without a duplicate, add --key w5-full-{w.tag}\n"), (rc, err)
@@ -6444,7 +6454,7 @@ def e_wrapper_wait(srv, w):
         rc, out, err = waited("--keep", "--timeout", raw)
         assert rc == 0 and w.ids(out) == [kept] and log.new(chat)[-1]["wait"] == asked, (raw, rc, out, err)
     # The output did not take the page: no acknowledgement, as with read.
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = waited(stdout=full)
     assert rc == 4 and "is not acknowledged" in err and mine.new_ids(chat) == [kept], (rc, err)
     if not w.as_json:
@@ -6598,28 +6608,19 @@ def e_wrapper_wait(srv, w):
                 wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
                 time.sleep(0.5)
                 curl = log.pids()[started]
-                assert p.poll() is None and not process_gone(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
+                assert p.poll() is None and process_running(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
                 p.send_signal(sig)
                 out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
             finally:
                 if p.poll() is None:
                     p.kill()
             assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
-            wait_until("the curl of the stopped wrapper is gone", lambda: process_gone(curl), timeout=5)
+            wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
             assert os.listdir(temporary) == [], (sig, os.listdir(temporary))
             later = sender.send(room, "after the wrapper was stopped")
             time.sleep(0.5)
             assert os.listdir(temporary) == [], (sig, os.listdir(temporary))   # nobody was left to write it down
             assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
-
-
-def process_gone(pid):
-    """No process with this ID is running (one that ended and waits to be collected counts as gone)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
-    except OSError:
-        return True
 
 
 def usage_text(kind):
