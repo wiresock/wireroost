@@ -41,7 +41,7 @@ without a text and shown where the message is; the same bytes in a download, alw
 of a neutral type whatever name and content were sent; a repeat with the same key; no way to a file
 of a chat the participant may not use; a file of exactly the largest size and one byte more, with and
 without a declared length; the total limit and that of one participant; uploads that hang and that are
-broken off; a chat deleted with its files, also during a download of one; a backup that has them; a
+broken off; downloads that nobody reads; a chat deleted with its files, also during a download of one; a backup that has them; a
 database of schema version 1 upgraded and taken back with the statements of
 [Deployment](deployment.md#going-back-to-033); files removed for their age), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
 the preview, that it acknowledges nothing, bad parameters) and its wait (a message in a chat
@@ -126,8 +126,8 @@ an unreachable server and a broken connection, each ending the wait after one re
 temporary file and not lose the message that comes later. Two scenarios are about files:
 `attach`, `attachments` and `download` (the first of them also with `--json`), and what
 `download` does with an answer whose SHA-256 does not fit or is not there, on a machine that
-cannot compute one, when another program replaces the file while it is saved, and with names
-that would lead out of the directory.
+cannot compute one, when another program replaces the file while it is saved, when it is killed
+in the middle of the file, and with names that would lead out of the directory.
 The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper

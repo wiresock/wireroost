@@ -659,6 +659,34 @@ function Test-Taken([string]$path) {
     return $null -ne (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)
 }
 
+# Writes the answer to a file that is made anew or not at all, through what was
+# opened then. Returns 0, 1 when the file could not be made, or 2 when it could
+# not be written; then it is removed again.
+function Write-New([string]$path) {
+    try {
+        $to = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+    } catch { return 1 }
+    $written = $true
+    try {
+        $from = [System.IO.File]::OpenRead($tmpOut)
+        try { $from.CopyTo($to); $to.Flush() } finally { $from.Dispose() }
+    } catch { $written = $false } finally { try { $to.Dispose() } catch { $written = $false } }
+    if ($written) { return 0 }
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    return 2
+}
+
+# Gives a file its name when nothing has that name; $false when it could not.
+# On Windows that is one step of the system. Elsewhere .NET looks first and
+# renames then, which would replace a file that appears in between; link makes
+# a second name in one step, and only when nothing has it.
+function Move-New([string]$from, [string]$to) {
+    if ([System.IO.Path]::DirectorySeparatorChar -ne '/') {
+        try { [System.IO.File]::Move($from, $to); return $true } catch { return $false }
+    }
+    try { $null = & link $from $to 2>&1; return ($LASTEXITCODE -eq 0) } catch { return $false }
+}
+
 function Stop-With([int]$code) {
     Remove-Temp
     exit $code
@@ -1152,25 +1180,27 @@ switch -CaseSensitive ($cmd) {
         }
         if (Test-Taken $target) { Remove-Temp; Fail "$target $isTaken" }
         # Relative to the current location of PowerShell, which the methods of
-        # .NET do not know. Made anew or not at all, also when something
-        # appears there meanwhile.
+        # .NET do not know.
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+        # First under another name, so that whatever stops the wrapper half-way,
+        # a file under the name it is to have is whole.
+        $slash = [string][System.IO.Path]::DirectorySeparatorChar
+        $part = ([string][System.IO.Path]::GetDirectoryName($full)).TrimEnd($slash) + $slash + '.wireroost-' + [guid]::NewGuid().ToString('N') + '.part'
+        $rc = 1
         try {
-            $to = [System.IO.File]::Open($full, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
-        } catch {
+            $rc = Write-New $part
+            if ($rc -eq 0 -and -not (Move-New $part $full)) {
+                $rc = 1
+                # A file system without hard links: only here can a file be
+                # left cut. On Windows the move needs none.
+                if ($slash -eq '/' -and -not (Test-Taken $target)) { $rc = Write-New $full }
+            }
+        } finally { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+        if ($rc -ne 0) {
             Remove-Temp
+            if ($rc -eq 2) { Fail "the file could not be written and is not saved: $target" }
             if (Test-Taken $target) { Fail "$target $isTaken" }
             Fail "cannot create the file: $target"
-        }
-        $written = $true
-        try {
-            $from = [System.IO.File]::OpenRead($tmpOut)
-            try { $from.CopyTo($to); $to.Flush() } finally { $from.Dispose() }
-        } catch { $written = $false } finally { try { $to.Dispose() } catch { $written = $false } }
-        if (-not $written) {
-            Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-            Remove-Temp
-            Fail "the file could not be written and is not saved: $target"
         }
         [System.IO.File]::WriteAllText($tmpOut, "Saved attachment $id as ${target}: $size bytes, sha256=$actual $checked.`n", $utf8)
         Write-Body -NoNewline

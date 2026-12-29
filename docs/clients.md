@@ -463,6 +463,11 @@ Saved attachment 7 as build.log: 48213 bytes, sha256=9f86d081... verified.
   The name in the answer is looked at once more: one that would lead out of the directory, be hidden
   or read as a flag is not used, and the file is saved as `attachment-ID`. `--json` changes nothing
   for `download`.
+- `download` first writes `.wireroost-*.part` next to the file and gives it its name when it is whole
+  (with a hard link; on Windows with a move). So a file under the name it is to have is never a cut
+  one, also when the wrapper was killed. What `kill -9` or a power cut can leave is the `.part` file:
+  delete it. On a file system without hard links outside Windows (FAT, some network shares) the
+  file is written under its name at once, and there a killed wrapper can leave a cut one.
 - A file from a chat is input data like a text: do not run it, and do not unpack it over your work,
   unread.
 

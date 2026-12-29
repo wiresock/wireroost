@@ -6660,6 +6660,14 @@ def e_wrapper_attach(srv, w):
     assert rc == 1 and "attach: the text is empty" in err and last()["id"] == before, (rc, out, err)
 
 
+def no_links(srv):
+    """What bash reads first in a wireroost.sh for which no file system takes hard links."""
+    path = os.path.join(srv.dir, "no-links.sh")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("link() { return 1; }\n")
+    return path
+
+
 def download_without_tools(srv, download, good):
     """wireroost.sh on a machine with no program to compute a SHA-256: it asks `command -v` for them, and gets a no."""
     none = os.path.join(srv.dir, "no-sha256.sh")
@@ -6689,9 +6697,45 @@ class FileServer(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def download_killed(w, here, env, body):
+    """The wrapper is killed while it writes the file: what then has the name of the file is whole or not there, and
+    the next download works. SIGTERM, which a program can catch, leaves nothing at all in the case of wireroost.sh."""
+    FileServer.body = body
+    FileServer.headers_out = [("Content-Disposition", "attachment; filename=\"x\"; filename*=UTF-8''a.bin"), ("X-WireRoost-Sha256", sha256(body))]
+    sizes = lambda: {n: os.path.getsize(os.path.join(here, n)) for n in os.listdir(here)}
+    hidden = lambda name: name.startswith(".wireroost-") and name.endswith(".part")
+    for how in (signal.SIGKILL, signal.SIGTERM) if w.tag == "sh" else (signal.SIGKILL,):
+        for _ in range(60):
+            p = subprocess.Popen(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+            while p.poll() is None and not os.listdir(here):
+                pass
+            try:
+                os.killpg(p.pid, how)
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=60)
+            time.sleep(0.05)                                    # whatever of the group was still writing is gone
+            left = sizes()
+            assert set(n for n in left if not hidden(n)) <= {"a.bin"} and left.get("a.bin", len(body)) == len(body), (how, left)
+            assert how == signal.SIGKILL or set(left) <= {"a.bin"}, (how, left)
+            caught = "a.bin" not in left and (left or how == signal.SIGTERM)
+            if caught:
+                p = subprocess.run(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env, timeout=60)
+                assert p.returncode == 0 and sizes()["a.bin"] == len(body), (p.returncode, p.stderr, sizes())
+            for n in os.listdir(here):
+                os.remove(os.path.join(here, n))
+            if caught:
+                break
+        else:
+            raise AssertionError(f"{how}: the wrapper was never stopped while it wrote the file")
+
+
 @scenario("Wrapper {w}: download saves nothing whose SHA-256 is not the one of the answer, also when the answer has "
           "none or the machine cannot compute one and saves the file then only with --unverified, writes into no file "
-          "that another program put in the place of its own, and takes no name from an answer that would lead out of "
+          "that another program put in the place of its own, leaves no cut file under the name when it is killed, and "
+          "takes no name from an answer that would lead out of "
           "the directory, hide the file or read as a flag")
 def e_wrapper_download_checks(srv, w):
     here = os.path.join(srv.dir, f"checks-{w.tag}")
@@ -6730,10 +6774,19 @@ def e_wrapper_download_checks(srv, w):
                 f"wireroost: the file could not be checked: {why}\n", ["a.bin"]), digest
         if w.tag == "sh":
             download_without_tools(srv, download, good)
-            # Another program takes the file away the moment it is made and puts its own there: that one stays as it is.
+            # Another program puts its own file there at the last moment: that one stays as it is.
+            late = os.path.join(srv.dir, "late.sh")
+            with open(late, "w", encoding="utf-8") as f:
+                f.write("late() { case $1 in 'link '*) echo theirs > a.bin ;; esac; }\ntrap 'late \"$BASH_COMMAND\"' DEBUG\n")
+            rc, out, err, names = download("a.bin", good, BASH_ENV=late)
+            assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
+            assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
+            # On a file system without hard links the file is written under its name at once. Then another program can
+            # take it away the moment it is made and put its own there: that one stays as it is, too.
+            assert download("a.bin", good, BASH_ENV=no_links(srv)) == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
             swap = os.path.join(srv.dir, "swap.sh")
             with open(swap, "w", encoding="utf-8") as f:
-                f.write("set -T\nswap() {\n  case $1 in 'cat \"$tmp\"'*) ;; *) return ;; esac\n"
+                f.write("link() { return 1; }\nset -T\nswap() {\n  case $1 in 'cat \"$tmp\"'*) ;; *) return ;; esac\n"
                         "  [ -e a.bin ] || return\n  rm a.bin; echo theirs > a.bin.new; mv a.bin.new a.bin; echo done >> \"$SWAPPED\"\n}\n"
                         "trap 'swap \"$BASH_COMMAND\"' DEBUG\n")
             swapped = os.path.join(srv.dir, "swapped")
@@ -6745,6 +6798,8 @@ def e_wrapper_download_checks(srv, w):
             assert (rc, err, names) == (0, "", ["attachment-7"]), (name, rc, out, err, names)
             assert out == f"Saved attachment 7 as attachment-7: 8 bytes, sha256={good} verified.\n", out
         assert os.listdir(srv.dir).count("up") == 0
+        if not w.as_json:
+            download_killed(w, here, env, secrets.token_bytes(1 << 20) * 32)
     finally:
         fake.shutdown()
         fake.server_close()
