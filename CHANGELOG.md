@@ -33,6 +33,9 @@ configuration.
   kept the port. A server started with `nohup` goes on there, as it is meant to.
 - `wireroost.sh send` with a closed standard input no longer prints a stray `Bad file descriptor`
   in bash 3.2, the bash of macOS.
+- Both client wrappers refuse a profile with a zero byte before they send anything. In bash 3.2
+  `wireroost.sh` took the server address only up to that byte, so the token could go to another
+  server; elsewhere the byte was dropped.
 
 ## [0.3.3] - 2026-12-25
 

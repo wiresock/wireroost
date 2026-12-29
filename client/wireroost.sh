@@ -286,7 +286,19 @@ scan_profile() {
     esac
   done < "$cfg"
 }
+# has_zero_byte — whether there is a zero byte in the profile. With an empty
+# delimiter read stops at one and succeeds; without one it fails at the end of
+# the file. A text file has none, and what becomes of it differs: bash 3.2
+# ends the line there, so the token would go to the address up to that byte,
+# later versions drop the byte, and curl has a way of its own.
+has_zero_byte() {
+  local LC_ALL=C before
+  IFS= read -r -d '' before < "$cfg"
+}
 if [ "$regular" -eq 1 ]; then
+  if has_zero_byte; then
+    die "the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero bytes: $cfg"
+  fi
   scan_profile
   if [ "$marked_start" -eq 1 ]; then
     die "the profile starts with a UTF-8 byte order mark, which curl does not accept: save the file as UTF-8 without a byte order mark: $cfg"

@@ -133,7 +133,9 @@ when two such files are joined. curl takes a mark at the start of a line for a p
 and what follows depends on the version of curl: the line is dropped, or the whole file is
 refused with an error of curl's own. So the wrappers refuse a profile with the mark at the start
 of the file or of a later line themselves, with exit code 1 and a message that names the line and
-says what to do, also when the profile is given with `WIREROOST_CURL_CONFIG`.
+says what to do, also when the profile is given with `WIREROOST_CURL_CONFIG`. They refuse a profile
+with a zero byte anywhere in the same way, before any request: the versions of bash, PowerShell
+and curl make different things of it. A file saved as UTF-16 is full of them.
 
 The wrapper is told which profile to use, it never picks one itself:
 

@@ -92,7 +92,7 @@ the acknowledgement after a full write, `--keep`, a closed output and the first-
 checked in both forms. The sixth is about profiles: two
 profiles on one machine, `--profile` and `WIREROOST_PROFILE`, the older variables, a missing
 profile, names that are not participant names, a profile without an address or with a bad one,
-a byte order mark at the start of the profile or of a later line, a relative path and a path
+a byte order mark at the start of the profile or of a later line, a zero byte in it (refused before any request), a relative path and a path
 to a named pipe in `WIREROOST_CURL_CONFIG`, the same messages and the same `--help` text from both wrappers. The seventh
 is about `help`: the wrapper prints the help text of the server with the address from the
 profile, and the commands that text lists are run as they are written (for `wireroost.sh` the

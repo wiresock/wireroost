@@ -64,12 +64,6 @@ def process_running(pid):
     return state != "" and not state.startswith("Z")
 
 
-def bash_version():
-    """The major version of the bash the wrapper runs in: 3 on macOS."""
-    return int(subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, text=True, timeout=30).stdout)
-
-
 def unwritable_output():
     """An open file that takes no output: every write to it fails, as on a full disk. macOS has no
     /dev/full; there it is a file that is open for reading only."""
@@ -6746,7 +6740,7 @@ BAD_ADDRESS = ("the server address in the profile is not valid: it must start wi
           "address in the profile; the older WIREROOST_URL with WIREROOST_CURL_CONFIG works as before, also with a "
           "relative path after a change of directory and with a path that is not a regular file; a missing "
           "profile, a name that is not a participant name, a profile without an address or with a bad one, a "
-          "byte order mark at the start of the profile or of a later line and no profile at all end with code 1 and the same message "
+          "byte order mark at the start of the profile or of a later line, a zero byte in it and no profile at all end with code 1 and the same message "
           "in both wrappers; the token stays in the file")
 def e_wrapper_profiles(srv, w):
     chat = f"w6-{w.tag}"
@@ -6842,12 +6836,25 @@ def e_wrapper_profiles(srv, w):
     # The address line may stand anywhere in the file, the last line may lack its line end.
     write(c, header(c) + "# a note\n" + address(url)[:-1])
     assert you("--profile", c) == c
-    # A zero byte in the line is dropped by both wrappers alike: the address they go to is the same. The bash 3.2
-    # of macOS cannot do that: for its read a line ends there.
-    if w.kind != "sh" or bash_version() >= 4:
-        write(c, address(dead.replace("127", "12\x007")) + header(c))
-        rc, out, err = call("--profile", c, "agents")
-        assert rc == 1 and out == "" and f"wireroost: server {dead} is unreachable" in err, (rc, out, err)
+    # A profile with a zero byte anywhere is refused before any request. bash 3.2, the bash of macOS, ends a line
+    # there: the token went to the address up to that byte, here to a server that is not WireRoost.
+    foreign = Foreign()
+    try:
+        zero = ("the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero "
+                "bytes: ")
+        for text in (address(foreign.url + "\x001") + header(c), address(foreign.url) + header(c).replace("Bearer ", "Bearer \0"),
+                     address(foreign.url) + header(c) + "\0", "\0" + address(foreign.url) + header(c),
+                     (address(foreign.url) + header(c)).encode("utf-16")):
+            path = write(c, text)
+            refused("--profile", c, "agents", say=zero + path)
+            refused("--profile", c, "send", chat, "not to be sent", WIREROOST_URL=foreign.url, say=zero + path)
+            refused("agents", WIREROOST_CURL_CONFIG=path, say=zero + path)
+            refused("agents", WIREROOST_CURL_CONFIG=path, WIREROOST_URL=foreign.url, say=zero + path)
+        assert foreign.asked == [], foreign.asked
+        write(c, address(foreign.url) + header(c))                     # without the byte the same profile leads there
+        assert call("--profile", c, "agents")[0] != 1 and foreign.asked, foreign.asked
+    finally:
+        foreign.close()
 
     # A relative path in WIREROOST_CURL_CONFIG is a path in the directory the call is made from, for the
     # wrapper as for curl, also when a shell session moved there after it started: the address and the
