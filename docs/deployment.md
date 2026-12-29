@@ -149,12 +149,13 @@ service of [`deploy/wireroost.service`](../deploy/wireroost.service), with the b
 the stop, so that it has every message the old version took:
 
 ```bash
-# 1. Stop the server. Then a backup, the configuration and the old binary, for a way back
+# 1. Stop the server. Then save the database, configuration and old binary, for a way back
 sudo systemctl stop wireroost
 sudo install -d -m 700 -o wireroost -g wireroost /var/backups/wireroost
 sudo -u wireroost wireroost backup --config /etc/wireroost/wireroost.toml /var/backups/wireroost/before-schema-2.db
 sudo -u wireroost wireroost check-db --standalone /var/backups/wireroost/before-schema-2.db   # must print OK
 sudo cp -p /etc/wireroost/wireroost.toml /var/backups/wireroost/
+sudo sh -c '! [ -e /var/lib/wireroost/participants.toml ] || cp -p /var/lib/wireroost/participants.toml /var/backups/wireroost/'
 sudo cp -p /usr/local/bin/wireroost /usr/local/bin/wireroost-0.3.3
 
 # 2. The new binary. check warns that the first start upgrades the database
@@ -163,6 +164,11 @@ sudo -u wireroost wireroost check --config /etc/wireroost/wireroost.toml
 sudo systemctl start wireroost
 curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" http://<server>:8080/version   # "schema_version": 2
 ```
+
+The database backup does not include the web-managed participants. The command above saves
+that file for the default database path; for another name or a symlink, see
+[Participants managed on the web page](participants.md#participants-managed-on-the-web-page).
+Keep both configuration files private, and omit the empty lock file.
 
 If the backup fails or `check-db` does not print OK, `sudo systemctl start wireroost` goes on with
 the old version and nothing has changed. `check` of the new version can be run before all this too,
@@ -201,8 +207,28 @@ Then there are two ways, both with the server stopped:
 
   The file of the database keeps its size: the room of the files goes to new messages. `VACUUM;` in
   `sqlite3` makes it smaller, and needs as much free disk space as the database takes.
-- **Restore the backup** from before the upgrade ([Restore](backup-and-restore.md#restore)) and put
-  the old binary back. The messages written since are lost.
+- **Restore the backup** from before the upgrade ([Restore](backup-and-restore.md#restore)).
+  The messages and files written since that backup are lost. Stop every writer and keep the
+  service stopped while installing the saved 0.3.3 binary. Remove the `attachment_` settings
+  from the configuration before running the restore script:
+
+  ```bash
+  sudo systemctl stop wireroost
+  sudo install -m 755 /usr/local/bin/wireroost-0.3.3 /usr/local/bin/wireroost
+  wireroost version   # wireroost 0.3.3
+  # Set BACKUP in restore.sh to before-schema-2.db, then:
+  sudo bash restore.sh
+  ```
+
+  The script starts the installed binary at the end. **Do not start 0.4.0 on the restored
+  database**: it would upgrade the schema again. If the restore fails before replacing the
+  database, the old schema-2 database is still in place; do not try to start 0.3.3 on it.
+  Resolve the failure and retry, or deliberately return to 0.4.0 with compatible configuration.
+  After a successful restore, `GET /version` must show version 0.3.3 and schema version 1.
+  On the same host the participant files can stay as they are. On a replacement host, restore
+  the separately saved configuration and managed participants before starting the restored
+  service, keeping their ownership and private modes. Do not inadvertently restore revoked
+  tokens. Check that an agent can read and send with its expected token.
 
 The database can be upgraded again later. The `attach`, `attachments` and `download` commands of
 the newer wrappers are answered `HTTP 404` by 0.3.3; their other commands work with it.

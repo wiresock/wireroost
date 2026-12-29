@@ -112,7 +112,12 @@ files of managed participants, but not databases and configurations with other n
 There is no restore command: a restore replaces the database file with a backup while the server
 is stopped. For the service of [`deploy/wireroost.service`](../deploy/wireroost.service) with
 `db_path = "/var/lib/wireroost/wireroost.db"`, save this script as `restore.sh`, set the paths at
-its top and run it as an administrator with `sudo bash restore.sh`:
+its top and run it as an administrator with `sudo bash restore.sh`.
+
+**For a version rollback**, stop the service and select the intended binary and compatible
+configuration before running this script. Step 7 automatically starts the installed binary.
+Starting 0.4.0 on a pre-0.4.0 backup upgrades its schema again; see
+[Going back to 0.3.3](deployment.md#going-back-to-033).
 
 ```bash
 #!/usr/bin/env bash
@@ -257,9 +262,14 @@ The script is not a transaction. `kill -9` or a power failure ends it without th
 The lock stops a server that runs as an ordinary user, as the service does; it does not stop one
 that runs as root. Nothing else may use the database during the restore.
 
-The configuration `wireroost.toml` (the participants and the hashes of their tokens) is not part
-of the database backup: keep a copy of it, too. A restore does not change the tokens. On a new
-machine, start the server once, so that it makes its database, and then run the script.
+Neither `wireroost.toml` nor the separate file with
+[web-managed participants](participants.md#participants-managed-on-the-web-page) is part of the
+database backup: keep copies of both, if present. A database-only restore does not change the
+tokens. Preserve the current participant files unless deliberately restoring a previous roster;
+restoring an older roster can also restore revoked tokens. On a new machine, install the intended
+server version and compatible configuration, including the managed participant file if present,
+with the appropriate owner and private modes. Start that version once so it makes its database,
+then run the script.
 
 ### Going back to the old database
 
