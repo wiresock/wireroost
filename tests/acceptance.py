@@ -3798,6 +3798,19 @@ def fresh_home(srv, tag):
     return tempfile.mkdtemp(prefix=f"home of {tag}-", dir=srv.dir)
 
 
+def in_home(home):
+    """The variables that give a program another home directory. .NET, and so PowerShell, does not go by HOME
+    on macOS: the system tells it where the application data is, and CFFIXED_USER_HOME is what the system goes by."""
+    return {"HOME": home, "CFFIXED_USER_HOME": home} if sys.platform == "darwin" else {"HOME": home}
+
+
+def powershell_folder(home):
+    """The directory of wireroost.ps1 and its profiles in a home directory: in LocalApplicationData, which
+    outside Windows is one directory on macOS and another one elsewhere."""
+    data = ("Library", "Application Support") if sys.platform == "darwin" else (".local", "share")
+    return os.path.join(home, *data, "wireroost")
+
+
 def files_under(top):
     found = []
     for folder, _, names in os.walk(top):
@@ -4105,21 +4118,21 @@ def e_setup_ps(srv):
     lab = srv.client("lab/tester")
 
     def run_in(home, command):
-        env = {"PATH": os.environ["PATH"], "HOME": home, "POWERSHELL_TELEMETRY_OPTOUT": "1", "NO_COLOR": "1"}
+        env = {"PATH": os.environ["PATH"], **in_home(home), "POWERSHELL_TELEMETRY_OPTOUT": "1", "NO_COLOR": "1"}
         return subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-Command", command], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                               env=env, timeout=180)
 
     def installed(home):
         """What the command left in its own directory; PowerShell keeps caches of its own elsewhere in the home."""
-        return files_under(os.path.join(home, ".local", "share", "wireroost"))
+        return files_under(powershell_folder(home))
 
     try:
         token, out = added(srv, "mac/setup-ps", "--url", url + "/")
         command = setup_commands(out)[1]
         wait_until("the new token is accepted", lambda: token_status(srv, token) == 200)
         home = fresh_home(srv, "ps")
-        folder = os.path.join(home, ".local", "share", "wireroost")     # LocalApplicationData outside Windows
+        folder = powershell_folder(home)
         wrapper, profile = os.path.join(folder, "wireroost.ps1"), os.path.join(folder, "mac_setup-ps.curl")
 
         p = run_in(home, command)
@@ -4237,7 +4250,7 @@ def e_setup_ps(srv):
         # quotes) and a space in its name: the command works there, and the call line it prints is quoted so
         # that it works as it is written.
         nasty = nasty_home(srv, "ps", extra="\u2018\u2019 ")
-        in_nasty = os.path.join(nasty, ".local", "share", "wireroost")
+        in_nasty = powershell_folder(nasty)
         p = run_in(nasty, command)
         assert p.returncode == 0 and p.stderr == "" and "WireRoost is set up" in p.stdout, (p.stdout, p.stderr)
         assert installed(nasty) == ["mac_setup-ps.curl", "wireroost.ps1"] and mode_of(in_nasty) == 0o700
@@ -4252,7 +4265,7 @@ def e_setup_ps(srv):
         p = run_in(wrong, command.replace(token, "0" * 64))
         assert p.returncode != 0 and "is set up" not in p.stdout, (p.returncode, p.stdout, p.stderr)
         assert "the token does not match" in p.stderr and "the connection check failed" in p.stderr, p.stderr
-        assert mode_of(os.path.join(wrong, ".local", "share", "wireroost", "mac_setup-ps.curl")) == 0o600
+        assert mode_of(os.path.join(powershell_folder(wrong), "mac_setup-ps.curl")) == 0o600
         assert installed(wrong) == ["mac_setup-ps.curl", "wireroost.ps1"], installed(wrong)
         # The new profile cannot be written (something else has its temporary name): the command stops,
         # and the profile that works stays whole, with its token and its mode.
@@ -5026,7 +5039,7 @@ class Wrapper:
         """Where this wrapper looks for the profile of --profile NAME; the setup commands write there."""
         if self.kind == "sh":
             return os.path.join(home, ".config", "wireroost")
-        return os.path.join(home, ".local", "share", "wireroost")        # LocalApplicationData outside Windows
+        return powershell_folder(home)
 
     def run_in(self, home, *args, env=None, timeout=60, cwd=None, moved_to=None):
         """A call that is given a home directory and nothing else: no WIREROOST_ variable unless env sets it.
@@ -5035,7 +5048,7 @@ class Wrapper:
         that first changes to that directory: cd in bash, Set-Location in PowerShell, which moves the
         location of PowerShell and leaves the directory of the process where it was."""
         full_env = {k: v for k, v in os.environ.items() if not k.startswith("WIREROOST_") and k != "XDG_DATA_HOME"}
-        full_env.update(HOME=home, POWERSHELL_TELEMETRY_OPTOUT="1", NO_COLOR="1")
+        full_env.update(in_home(home), POWERSHELL_TELEMETRY_OPTOUT="1", NO_COLOR="1")
         full_env.update(env or {})
         cmd = self.cmd + list(args)
         if moved_to is not None:

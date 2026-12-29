@@ -1639,6 +1639,10 @@ mod tests {
         let dir = home.join(".config").join(PROFILE_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(home.join(".local").join("bin")).unwrap();
+        if cfg!(target_os = "macos") {
+            // Every home directory there has it, and PowerShell does not name it when it is missing.
+            std::fs::create_dir_all(home.join("Library").join("Application Support")).unwrap();
+        }
         for profile in profiles {
             std::fs::write(dir.join(profile), "profile\n").unwrap();
         }
@@ -1741,41 +1745,13 @@ mod tests {
     /// PowerShell is found (WIREROOST_PWSH or pwsh on the PATH).
     #[test]
     fn the_powershell_cleanup_command_removes_the_profile_and_then_the_wrapper() {
-        let pwsh = std::env::var("WIREROOST_PWSH").ok().or_else(|| {
-            std::env::var("PATH").ok().and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("pwsh"))
-                    .find(|p| p.is_file())
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-        });
-        let Some(pwsh) = pwsh else {
+        let Some(pwsh) = cleanup_pwsh() else {
             eprintln!("skipped: no PowerShell");
             return;
         };
         let home = cleanup_home("ps", &[], false);
-        let run = |command: &str| {
-            let out = std::process::Command::new(&pwsh)
-                .args(["-NoProfile", "-NonInteractive", "-Command", command])
-                .env("HOME", &home)
-                .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
-                .output()
-                .unwrap();
-            (
-                out.status.success(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            )
-        };
-        // Where PowerShell keeps the local application data.
-        let (ok, local, err) = run("[Environment]::GetFolderPath('LocalApplicationData')");
-        assert!(ok, "{err}");
-        let dir = std::path::PathBuf::from(local.trim()).join(PROFILE_DIR);
-        assert!(
-            dir.starts_with(&home),
-            "{} is not under the temporary HOME",
-            dir.display()
-        );
+        let run = |command: &str| run_pwsh(&pwsh, &home, command);
+        let dir = pwsh_profile_dir(&pwsh, &home);
         std::fs::create_dir_all(&dir).unwrap();
         let wrapper = dir.join(WRAPPER_PS1);
         std::fs::write(&wrapper, "# wrapper\n").unwrap();
@@ -1971,36 +1947,13 @@ mod tests {
     fn the_powershell_cleanup_command_keeps_the_wrapper_when_absent_and_fails_when_it_cannot_remove()
      {
         use std::os::unix::fs::PermissionsExt;
-        let pwsh = std::env::var("WIREROOST_PWSH").ok().or_else(|| {
-            std::env::var("PATH").ok().and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("pwsh"))
-                    .find(|p| p.is_file())
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-        });
-        let Some(pwsh) = pwsh else {
+        let Some(pwsh) = cleanup_pwsh() else {
             eprintln!("skipped: no PowerShell");
             return;
         };
         let home = cleanup_home("ps-absent", &[], false);
-        let run = |command: &str| {
-            let out = std::process::Command::new(&pwsh)
-                .args(["-NoProfile", "-NonInteractive", "-Command", command])
-                .env("HOME", &home)
-                .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
-                .output()
-                .unwrap();
-            (
-                out.status.success(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            )
-        };
-        let (ok, local, err) = run("[Environment]::GetFolderPath('LocalApplicationData')");
-        assert!(ok, "{err}");
-        let dir = std::path::PathBuf::from(local.trim()).join(PROFILE_DIR);
-        assert!(dir.starts_with(&home), "{}", dir.display());
+        let run = |command: &str| run_pwsh(&pwsh, &home, command);
+        let dir = pwsh_profile_dir(&pwsh, &home);
         std::fs::create_dir_all(&dir).unwrap();
         let wrapper = dir.join(WRAPPER_PS1);
         std::fs::write(&wrapper, "# wrapper\n").unwrap();
@@ -2068,12 +2021,14 @@ mod tests {
         })
     }
 
-    /// Runs a PowerShell command with HOME set to the given directory:
-    /// success, stdout and stderr.
+    /// Runs a PowerShell command with the given home directory: success,
+    /// stdout and stderr. On macOS .NET asks the system for its folders, which
+    /// goes by CFFIXED_USER_HOME and not by HOME.
     fn run_pwsh(pwsh: &str, home: &std::path::Path, command: &str) -> (bool, String, String) {
         let out = std::process::Command::new(pwsh)
             .args(["-NoProfile", "-NonInteractive", "-Command", command])
             .env("HOME", home)
+            .env("CFFIXED_USER_HOME", home)
             .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
             .output()
             .unwrap();
@@ -2092,9 +2047,16 @@ mod tests {
             "[Environment]::GetFolderPath('LocalApplicationData')",
         );
         assert!(ok, "{err}");
-        let dir = std::path::PathBuf::from(local.trim()).join(PROFILE_DIR);
-        assert!(dir.starts_with(home), "{} is not under HOME", dir.display());
-        dir
+        let data = std::path::PathBuf::from(local.trim())
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("no local application data at {local:?}: {e}"));
+        let home = home.canonicalize().unwrap();
+        assert!(
+            data.starts_with(&home),
+            "{} is not under HOME",
+            data.display()
+        );
+        data.join(PROFILE_DIR)
     }
 
     fn profile_text(url: Option<&str>) -> String {
@@ -2139,6 +2101,7 @@ mod tests {
         let mut child = std::process::Command::new(&pwsh)
             .args(["-NoProfile"])
             .env("HOME", &home)
+            .env("CFFIXED_USER_HOME", &home)
             .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
