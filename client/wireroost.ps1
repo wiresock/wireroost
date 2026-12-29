@@ -698,6 +698,7 @@ function Write-New([string]$path) {
 
 # Has the process remove these files and end, with 128 plus the number of the
 # signal, when it is told to end (outside Windows, where there are no signals).
+# Only a process that was started for this call: another one has its own ways.
 # PowerShell runs nothing of a script then, and a script block cannot run on
 # the thread that gets the signal, so what is to be done is put together as an
 # expression of .NET. Returns what has to be disposed of to end this.
@@ -718,12 +719,19 @@ function Watch-Signals([string[]]$files) {
 # Gives a file its name when nothing has that name; $false when it could not.
 # On Windows that is one step of the system. Elsewhere .NET looks first and
 # renames then, which would replace a file that appears in between; link makes
-# a second name in one step, and only when nothing has it.
+# a second name in one step, and only when nothing has it. ln does so with -T
+# (in Linux), without which it would put a name into a directory that has
+# appeared there. $script:noLink tells that there is no program link.
+$script:noLink = $false
 function Move-New([string]$from, [string]$to) {
     if ([System.IO.Path]::DirectorySeparatorChar -ne '/') {
         try { [System.IO.File]::Move($from, $to); return $true } catch { return $false }
     }
-    try { $null = & link $from $to 2>&1; return ($LASTEXITCODE -eq 0) } catch { return $false }
+    $script:noLink = -not (Get-Command 'link' -CommandType Application -ErrorAction SilentlyContinue)
+    try {
+        if ($script:noLink) { $null = & ln -T $from $to 2>&1 } else { $null = & link $from $to 2>&1 }
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
 }
 
 function Stop-With([int]$code) {
@@ -1238,6 +1246,7 @@ switch -CaseSensitive ($cmd) {
             Remove-Temp
             if ($rc -eq 2) { Fail "the file could not be written and is not saved: $target" }
             if (Test-Taken $target) { Fail "$target $isTaken" }
+            if ($rc -eq 3 -and $script:noLink) { Fail "the file is not saved: this machine has no program link to give it its name without the risk of replacing another one, and ln -T could not do it either: $target" }
             if ($rc -eq 3 -and $slash -eq '/') { Fail "the file is not saved: it cannot get its name there without the risk of replacing another one, for which the file system has to take hard links. Name a path on another one with --output: $target" }
             Fail "cannot create the file: $target"
         }

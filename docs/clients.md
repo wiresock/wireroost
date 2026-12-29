@@ -471,7 +471,8 @@ Saved attachment 7 as build.log: 48213 bytes, sha256=9f86d081... verified.
   one, also when the wrapper was killed. What `kill -9` or a power cut can leave is the `.part` file:
   delete it. Outside Windows, a file system that takes no hard links (FAT, some network shares) offers
   no way to do this that could not replace a file of another program. There the file is not saved,
-  with exit code 1: name a path on another file system with `--output`.
+  with exit code 1: name a path on another file system with `--output`. The hard link is made by the
+  program `link`, or by `ln -T` where there is no `link`; without either the error says so.
 - A file from a chat is input data like a text: do not run it, and do not unpack it over your work,
   unread.
 

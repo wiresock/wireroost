@@ -129,8 +129,8 @@ itself, which must go on. Two scenarios are about files: `attach`, `attachments`
 `download` (the first of them also with `--json`), and what
 `download` does with an answer whose SHA-256 does not fit or is not there, on a machine that
 cannot compute one, when another program puts a file there while it is saved, when there are no
-hard links, when it is killed in the middle of the file, and with names that would lead out of
-the directory.
+hard links or no program that makes them, when it is killed in the middle of the file, and with
+names that would lead out of the directory.
 The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper

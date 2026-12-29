@@ -1005,11 +1005,14 @@ case "$cmd" in
       1) taken "$target"; die "cannot create the file: $target" ;;
       *) die "the file could not be written and is not saved: $target" ;;
     esac
-    # link gives it that name too, in one step and only when nothing has it (ln
-    # would put a link into a directory that has appeared there). There is no
-    # other way that cannot meet with a file another program puts there.
-    if ! link "$part" "$target" 2>/dev/null; then
+    # link gives it that name too, in one step and only when nothing has it. So
+    # does ln -T (in Linux); without -T it would put a link into a directory
+    # that has appeared there. There is no other way that cannot meet with a
+    # file another program puts there.
+    if command -v link >/dev/null 2>&1; then by=link; else by='ln -T'; fi
+    if ! $by "$part" "$target" 2>/dev/null; then
       taken "$target"
+      [ "$by" = link ] || die "the file is not saved: this machine has no program link to give it its name without the risk of replacing another one, and ln -T could not do it either: $target"
       die "the file is not saved: it cannot get its name there without the risk of replacing another one, for which the file system has to take hard links. Name a path on another one with --output: $target"
     fi
     rm -f "$part"

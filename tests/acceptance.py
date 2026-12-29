@@ -6669,6 +6669,23 @@ def no_links(srv, w, before):
     return folder + os.pathsep + os.environ["PATH"]
 
 
+def no_link_program(srv, w, knows_t):
+    """The environment of a machine that has no program link, and an ln that knows -T, as in Linux, or does not."""
+    folder = tempfile.mkdtemp(prefix=f"no-link-program-{w.tag}-", dir=srv.dir)
+    ln = f'[ "$1" = -T ] && exec {shlex.quote(shutil.which("link"))} "$2" "$3"' if knows_t else "echo 'ln: illegal option -- T' >&2"
+    with open(os.path.join(folder, "ln"), "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\n{ln}\nexit 1\n")
+    os.chmod(os.path.join(folder, "ln"), 0o755)
+    if w.kind == "ps1":                                         # curl and this ln are all it runs
+        os.symlink(shutil.which("curl"), os.path.join(folder, "curl"))
+        os.symlink(shutil.which("test"), os.path.join(folder, "test"))
+        return {"PATH": folder}
+    setup = os.path.join(folder, "setup.sh")
+    with open(setup, "w", encoding="utf-8") as f:
+        f.write('command() { case "$*" in "-v link") return 1 ;; esac; builtin command "$@"; }\nlink() { return 127; }\n')
+    return {"BASH_ENV": setup, "PATH": folder + os.pathsep + os.environ["PATH"]}
+
+
 def download_without_tools(srv, download, good):
     """wireroost.sh on a machine with no program to compute a SHA-256: it asks `command -v` for them, and gets a no."""
     none = os.path.join(srv.dir, "no-sha256.sh")
@@ -6785,7 +6802,7 @@ def e_wrapper_download_checks(srv, w):
             # Another program puts its own file there at the last moment: that one stays as it is.
             late = os.path.join(srv.dir, "late.sh")
             with open(late, "w", encoding="utf-8") as f:
-                f.write("late() { case $1 in 'link '*) echo theirs > a.bin ;; esac; }\ntrap 'late \"$BASH_COMMAND\"' DEBUG\n")
+                f.write("late() { case $1 in '$by '*) echo theirs > a.bin ;; esac; }\ntrap 'late \"$BASH_COMMAND\"' DEBUG\n")
             rc, out, err, names = download("a.bin", good, BASH_ENV=late)
             assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
             assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
@@ -6797,6 +6814,12 @@ def e_wrapper_download_checks(srv, w):
         rc, out, err, names = download("a.bin", good, PATH=no_links(srv, w, "echo theirs > a.bin"))
         assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
         assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
+        # A machine without the program link: ln -T of Linux does the same. Where ln knows no -T, the error names the cause.
+        assert download("a.bin", good, **no_link_program(srv, w, True)) == (
+            0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
+        assert download("a.bin", good, **no_link_program(srv, w, False)) == (
+            1, "", "wireroost: the file is not saved: this machine has no program link to give it its name without the risk of "
+            "replacing another one, and ln -T could not do it either: a.bin\n", [])
         for name in ("..%2Fup", ".bashrc", "-rf", "%2Fetc%2Fpasswd", "a%0Ab", "a%00b", "a%2", "a b", "", "%2E%2E"):
             rc, out, err, names = download(name, good)
             assert (rc, err, names) == (0, "", ["attachment-7"]), (name, rc, out, err, names)
