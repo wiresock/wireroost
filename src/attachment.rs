@@ -14,6 +14,10 @@ pub struct Limits {
     pub max_file: u64,
     /// All the files the server keeps, together.
     pub total: u64,
+    /// Those of them that one participant sent: half of `total`, so that one
+    /// agent in a loop leaves room to the others, and never less than one
+    /// file of the largest size.
+    pub total_of_one: u64,
     /// How many days a file is kept; 0 for as long as its message.
     pub max_age_days: u64,
 }

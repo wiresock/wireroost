@@ -50,6 +50,8 @@ pub struct NewAttachment {
     pub data: Vec<u8>,
     /// The most that all the files may take together, in bytes.
     pub total_limit: u64,
+    /// How many of them may come from one participant (`Limits::total_of_one`).
+    pub sender_limit: u64,
 }
 
 /// A file as the answers name it.
@@ -145,7 +147,17 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / MIB as f64)
 }
 
-/// Decides whether a new file may be stored. Called in the transaction of
+/// How many bytes the files on the server take.
+pub(super) const KEPT: &str = "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE stored = 1";
+
+/// How many of them came from one participant. `CROSS JOIN` has SQLite go
+/// through the files and look up the message of each, not the other way
+/// round: there are far fewer files than messages.
+pub(super) const KEPT_OF_ONE: &str = "SELECT COALESCE(SUM(a.size), 0)
+     FROM attachments a CROSS JOIN messages m ON m.id = a.message_id
+     WHERE a.stored = 1 AND m.sender = ?1";
+
+/// Decides whether a new file of `sender` may be stored. Called in the transaction of
 /// its message, before anything is written.
 ///
 /// The file goes to the write-ahead log and then to the database file, so
@@ -155,6 +167,7 @@ pub(super) fn check_room(
     conn: &Connection,
     storage: &Storage,
     space: &Space,
+    sender: &str,
     new: &NewAttachment,
 ) -> Result<(), ApiError> {
     let refused = |why: String| Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, why));
@@ -166,12 +179,7 @@ pub(super) fn check_room(
                 .into(),
         );
     }
-    let kept: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE stored = 1",
-        [],
-        |r| r.get(0),
-    )?;
-    let kept = kept.max(0) as u64;
+    let kept = conn.query_row(KEPT, [], |r| r.get::<_, i64>(0))?.max(0) as u64;
     if kept.saturating_add(size) > new.total_limit {
         return refused(format!(
             "the files on this server take {} of the {} they may take together \
@@ -181,6 +189,23 @@ pub(super) fn check_room(
             mib(new.total_limit),
             mib(size)
         ));
+    }
+    // Nobody can go over the limit of one participant while all the files
+    // together are within it, so the sum by sender is seldom needed.
+    if kept.saturating_add(size) > new.sender_limit {
+        let theirs = conn.query_row(KEPT_OF_ONE, [sender], |r| r.get::<_, i64>(0))?;
+        let theirs = theirs.max(0) as u64;
+        if theirs.saturating_add(size) > new.sender_limit {
+            return refused(format!(
+                "the files that '{sender}' sent take {} of the {} that one participant may take \
+                 on this server (half of attachment_total_mb), and this one of {} does not fit: \
+                 nothing was stored. Room appears when the owner deletes a chat with these files \
+                 or raises the limit",
+                mib(theirs),
+                mib(new.sender_limit),
+                mib(size)
+            ));
+        }
     }
     Ok(())
 }

@@ -67,8 +67,9 @@ synchronous = "full"
 attachment_max_mb = 4
 
 # All files together, MB, at least attachment_max_mb. A file that would go over it is rejected
-# with error 507, and messages without a file still go. The free-space threshold above counts for
-# files too: a file has to fit twice above min_free_mb.
+# with error 507, and messages without a file still go. The files that one participant sent may take
+# half of this, in all chats together. The free-space threshold above counts for files too: a file
+# has to fit twice above min_free_mb.
 attachment_total_mb = 256
 
 # How many days a file is kept, up to 36500. 0 - as long as its message, until the owner deletes

@@ -1995,7 +1995,7 @@ pub fn post(conn: &mut Connection, m: NewMessage) -> Result<PostOutcome, ApiErro
         ));
     }
     if let Some(file) = &m.attachment {
-        attachments::check_room(&tx, &m.storage, &space, file)?;
+        attachments::check_room(&tx, &m.storage, &space, &m.sender, file)?;
     }
     let last = last_id_of(&tx, &m.chat)?;
     if let Some(reply_to) = m.reply_to {

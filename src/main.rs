@@ -616,8 +616,10 @@ fn attachment_summary(cfg: &config::Config) -> String {
         days => format!("kept for {days} days"),
     };
     format!(
-        "Attachments: up to {} MiB each, {} MiB together, {kept}\n",
-        cfg.attachment_max_mb, cfg.attachment_total_mb
+        "Attachments: up to {} MiB each, {} MiB together ({} MiB from one participant), {kept}\n",
+        cfg.attachment_max_mb,
+        cfg.attachment_total_mb,
+        cfg.attachment_limits().total_of_one / attachment::MIB
     )
 }
 

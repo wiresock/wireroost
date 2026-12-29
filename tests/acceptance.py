@@ -1772,7 +1772,11 @@ def e_attachment_limits(srv):
         resp = conn.getresponse()
         assert resp.status == 413 and b"larger than 1 MiB" in resp.read()
         conn.close()
-        status, second = attach(lab, "al-two", "second.bin", full[::-1])
+        # One participant takes half of the room at most, in all chats together; the others go on.
+        status, data = attach(lab, "al-two", "second.bin", b"z")
+        assert status == 507 and "'lab/tester' sent take 1.0 MiB of the 1.0 MiB" in data["error"], (status, data)
+        assert "nothing was stored" in data["error"] and lab.json("GET", "/c/al-two/attachments")[0] == 404, data
+        status, second = attach(own.client("win/builder"), "al-two", "second.bin", full[::-1])
         assert status == 201, (status, second)
         status, data = attach(lab, "al-two", "third.bin", b"z", text="one byte too many")
         assert status == 507 and "attachment_total_mb" in data["error"] and "nothing was stored" in data["error"], (status, data)
@@ -1792,7 +1796,7 @@ def e_attachment_limits(srv):
         assert attach(lab, "al-two", "third.bin", b"z", text="now it fits")[0] == 201
 
         p = cli(own, "check", "--config", own.cfg_path)
-        assert p.returncode == 0 and "\nAttachments: up to 1 MiB each, 2 MiB together, kept as long as their messages\n" in p.stdout, p.stdout
+        assert p.returncode == 0 and "\nAttachments: up to 1 MiB each, 2 MiB together (1 MiB from one participant), kept as long as their messages\n" in p.stdout, p.stdout
         own.write_config(attachment_max_mb=0)
         own.restart()
         status, data = attach(lab, "al-two", "fourth.bin", b"z")

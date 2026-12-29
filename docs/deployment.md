@@ -168,10 +168,10 @@ and does it by itself once there is room.
 
 The configuration needs no change: without the three `attachment_` settings the server takes files
 up to 4 MiB each and 256 MiB together. The database, and with it every backup, can grow by that
-much. Set `attachment_total_mb` to what the disk can hold, or `attachment_max_mb = 0` to take no
-files at all. A reverse proxy with a limit of its own for the size of a request has to allow the
-largest file and 1 MiB of text; the Caddy template has no such limit, nginx allows 1 MiB unless
-`client_max_body_size` says otherwise.
+much; the files of one participant take half of that at most. Set `attachment_total_mb` to what the
+disk can hold, or `attachment_max_mb = 0` to take no files at all. A reverse proxy with a limit of
+its own for the size of a request has to allow the largest file and 1 MiB of text; the Caddy
+template has no such limit, nginx allows 1 MiB unless `client_max_body_size` says otherwise.
 
 Run the setup command again on the machines of the agents, or fetch the wrapper there, to get
 `attach`, `attachments` and `download`. The older wrappers work as before: `read` and `history`

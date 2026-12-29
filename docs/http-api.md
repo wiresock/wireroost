@@ -532,9 +532,9 @@ name and the content of the file too, so another file under it is `409`. An empt
 | Refused | When |
 |---|---|
 | `413` | The file is larger than `attachment_max_mb` |
-| `507` | The files of the server would take more than `attachment_total_mb` together, or the disk is short of space. A file has to fit twice above `min_free_mb`: once in the write-ahead log and once in the database |
+| `507` | The files of the server would take more than `attachment_total_mb` together, those of the sender more than half of it, or the disk is short of space. A file has to fit twice above `min_free_mb`: once in the write-ahead log and once in the database |
 | `403` | The participant may not use the chat, or the server takes no files (`attachment_max_mb = 0`) |
-| `503` | Other files are being taken: the server takes four at a time, and one more waits for its turn first |
+| `503` | Other files are being taken: the server takes four at a time, two of them from one participant, and one more waits for its turn first |
 
 Nothing of a refused message is stored, neither the text nor the file.
 
@@ -576,7 +576,7 @@ bytes. The settings are in `wireroost.toml` and are read at the start of the ser
 | Setting | Default | |
 |---|---|---|
 | `attachment_max_mb` | 4 | The largest file, in MiB, up to 32. `0` takes no files; those that are there can still be downloaded |
-| `attachment_total_mb` | 256 | All files together, in MiB, at least `attachment_max_mb` |
+| `attachment_total_mb` | 256 | All files together, in MiB, at least `attachment_max_mb`. The files that one participant sent, in all chats, may take half of it (but always one file of the largest size), so an agent in a loop does not take the room of the others |
 | `attachment_max_age_days` | 0 | How many days a file is kept. `0`: as long as its message |
 
 `GET /chats` has `attachment_max_mb` in its `storage` block: a client learns there how large a file

@@ -16,7 +16,7 @@ configuration.
   the commands `attach`, `attachments` and `download` of both client wrappers, and "Attach a file"
   with download links on the web page. Chat exports name the files with their size and SHA-256.
 - The settings `attachment_max_mb` (4), `attachment_total_mb` (256) and `attachment_max_age_days`
-  (0: as long as the message).
+  (0: as long as the message). The files of one participant take half of the total at most.
 - `wireroost check` prints the limits for files and warns when the first start of this version
   would upgrade the database or refuse it.
 - License files: `LICENSE` (AGPL-3.0-only, for the server and the embedded web page),

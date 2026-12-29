@@ -350,6 +350,7 @@ pub(super) async fn upload(
             sha256,
             data,
             total_limit: app.attachments.total,
+            sender_limit: app.attachments.total_of_one,
         }),
         storage: app.storage.clone(),
     };

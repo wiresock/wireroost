@@ -310,8 +310,21 @@ async fn a_file_over_the_size_limit_is_413_and_nothing_is_written() {
     let (status, answer) = upload(&svc, &format!("{uri}&text_bytes=2"), LAB, body).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
 
+    // One participant takes half of the room for files at most, the others go on.
+    let before = written(&app).await;
+    let (status, answer) = upload(&svc, uri, LAB, "x").await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        answer["error"],
+        "the files that 'lab/tester' sent take 1.0 MiB of the 1.0 MiB that one participant may \
+         take on this server (half of attachment_total_mb), and this one of 0.0 MiB does not fit: \
+         nothing was stored. Room appears when the owner deletes a chat with these files or raises \
+         the limit"
+    );
+    assert_eq!(written(&app).await, before);
+
     // The limit for all the files together.
-    let (status, _) = upload(&svc, uri, LAB, pattern(MIB)).await;
+    let (status, _) = upload(&svc, uri, BUILDER, pattern(MIB)).await;
     assert_eq!(status, StatusCode::CREATED);
     let before = written(&app).await;
     let (status, answer) = upload(&svc, uri, LAB, "x").await;

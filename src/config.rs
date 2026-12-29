@@ -253,9 +253,12 @@ impl Config {
 
     /// The limits for the files of messages.
     pub fn attachment_limits(&self) -> Limits {
+        let max_file = self.attachment_max_mb.saturating_mul(MIB);
+        let total = self.attachment_total_mb.saturating_mul(MIB);
         Limits {
-            max_file: self.attachment_max_mb.saturating_mul(MIB),
-            total: self.attachment_total_mb.saturating_mul(MIB),
+            max_file,
+            total,
+            total_of_one: (total / 2).max(max_file),
             max_age_days: self.attachment_max_age_days,
         }
     }
@@ -772,9 +775,13 @@ mod tests {
             Ok(Limits {
                 max_file: 4 * MIB,
                 total: 256 * MIB,
+                total_of_one: 128 * MIB,
                 max_age_days: 0
             })
         );
+        // The largest file has room in the part of one participant.
+        let small = limits("attachment_max_mb = 4\nattachment_total_mb = 5").unwrap();
+        assert_eq!((small.total, small.total_of_one), (5 * MIB, 4 * MIB));
         // The example names the defaults.
         let example = include_str!("../wireroost.example.toml");
         for line in [

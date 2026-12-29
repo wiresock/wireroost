@@ -12,6 +12,7 @@ fn file(name: &str, data: &[u8]) -> NewAttachment {
         sha256: sha256_hex(data),
         data: data.to_vec(),
         total_limit: TOTAL,
+        sender_limit: TOTAL,
     }
 }
 
@@ -227,6 +228,48 @@ fn a_file_over_the_total_limit_is_refused_and_nothing_is_written() {
     db.send(limited(&db, "c.bin", 1));
     delete_chat(&mut db.conn, "c").unwrap();
     db.send(limited(&db, "d.bin", 1000));
+}
+
+/// One participant fills its part and not the server: the others go on.
+#[test]
+fn a_file_over_the_limit_of_its_sender_is_refused_and_the_others_go_on() {
+    let mut db = TestDb::open(Synchronous::Normal);
+    let limited = |db: &TestDb, chat: &str, sender: &str, size: usize| {
+        let mut m = db.with_file(chat, sender, "a.bin", &bytes(size));
+        let file = m.attachment.as_mut().unwrap();
+        (file.total_limit, file.sender_limit) = (1000, 500);
+        m
+    };
+    // The sum is over all chats.
+    db.send(limited(&db, "c", BUILDER, 200));
+    db.send(limited(&db, "other", BUILDER, 200));
+    let before = everything(&db);
+    let m = limited(&db, "third", BUILDER, 101);
+    let e = refused(post(&mut db.conn, m));
+    assert_eq!(e.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert!(
+        e.message.contains(&format!("'{BUILDER}' sent"))
+            && e.message.contains("half of attachment_total_mb"),
+        "{}",
+        e.message
+    );
+    assert_eq!(everything(&db), before);
+    // Exactly to the limit; then the others still have their part.
+    db.send(limited(&db, "third", BUILDER, 100));
+    db.send(limited(&db, "c", LAB, 500));
+    // All together are at the limit of the server now, and that is what is said.
+    let m = limited(&db, "c", BUILDER, 1);
+    let e = refused(post(&mut db.conn, m));
+    assert!(
+        e.message.contains("the files on this server take"),
+        "{}",
+        e.message
+    );
+    // A deleted chat gives the room back, an expired file too.
+    delete_chat(&mut db.conn, "third").unwrap();
+    db.send(limited(&db, "c", BUILDER, 100));
+    assert_eq!(expire_attachments(&mut db.conn, "9999", 9).unwrap(), 4);
+    db.send(limited(&db, "c", BUILDER, 500));
 }
 
 #[test]
@@ -590,8 +633,16 @@ fn the_queries_use_the_indexes() {
     db.send(db.with_file("c", LAB, "a.bin", b"a"));
     for (sql, index) in [
         (
-            "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE stored = 1",
+            crate::db::attachments::KEPT,
             "COVERING INDEX attachments_stored",
+        ),
+        (
+            &crate::db::attachments::KEPT_OF_ONE.replace("?1", "'a'"),
+            "SEARCH a USING INDEX attachments_stored (stored=?)",
+        ),
+        (
+            &crate::db::attachments::KEPT_OF_ONE.replace("?1", "'a'"),
+            "SEARCH m USING INTEGER PRIMARY KEY",
         ),
         (
             "SELECT id FROM attachments WHERE stored = 1 AND ts < 'x' ORDER BY ts LIMIT 5",
