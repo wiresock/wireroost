@@ -302,15 +302,27 @@ pub fn attachment(
             ),
         ));
     }
-    let part = attachment_part(&tx, id, 0)?;
+    // The row was there a moment ago, in this very transaction.
+    let part = attachment_part(&tx, id, 0)?.unwrap_or_default();
     Ok((file, part))
 }
 
 /// The part of a file that begins at `offset`: `ATTACHMENT_PART` bytes, or
-/// what is left. An error when the file is not there any more: IDs are never
-/// given again, so it cannot be another file.
-pub fn attachment_part(conn: &Connection, id: i64, offset: u64) -> Result<Vec<u8>, ApiError> {
+/// what is left. `None` when the file is not there any more, because its chat
+/// was deleted or it has expired: IDs are never given again, so it cannot be
+/// another file.
+pub fn attachment_part(
+    conn: &Connection,
+    id: i64,
+    offset: u64,
+) -> Result<Option<Vec<u8>>, ApiError> {
     use std::io::{Read, Seek, SeekFrom};
+    let there = conn
+        .prepare_cached("SELECT 1 FROM attachments WHERE id = ?1 AND stored = 1")?
+        .exists([id])?;
+    if !there {
+        return Ok(None);
+    }
     let mut data = conn.blob_open(MAIN_DB, "attachments", "data", id, true)?;
     let mut part = Vec::new();
     data.seek(SeekFrom::Start(offset))
@@ -323,7 +335,7 @@ pub fn attachment_part(conn: &Connection, id: i64, offset: u64) -> Result<Vec<u8
             tracing::error!(error = %e, "could not read an attachment");
             ApiError::unavailable("temporary storage error, try again later")
         })?;
-    Ok(part)
+    Ok(Some(part))
 }
 
 /// Removes the bytes of the files that came before `before`, the oldest

@@ -351,7 +351,7 @@ pub(super) async fn list(
 }
 
 /// The read of the next part of a file.
-type NextPart = dyn Future<Output = Result<Vec<u8>, ApiError>> + Send;
+type NextPart = dyn Future<Output = std::io::Result<Vec<u8>>> + Send;
 
 /// The body of a download: the file, a part at a time (see
 /// `db::ATTACHMENT_PART`). The next part is read only when the connection has
@@ -399,6 +399,19 @@ impl hyper::body::Body for FileBody {
                 Box::pin(async move {
                     db.call(move |conn| db::attachment_part(conn, id, sent))
                         .await
+                        .map_err(|e| {
+                            tracing::warn!(error = e.message, "a download stopped half-way");
+                            std::io::Error::other(e.message)
+                        })?
+                        .ok_or_else(|| {
+                            // The chat was deleted or the file expired
+                            // meanwhile: nothing has failed.
+                            tracing::info!(
+                                attachment = id,
+                                "a file was removed during its download"
+                            );
+                            std::io::Error::other("the file was removed meanwhile")
+                        })
                 })
             });
             match reading.as_mut().poll(cx) {
@@ -407,13 +420,11 @@ impl hyper::body::Body for FileBody {
                     this.reading = None;
                     match read {
                         Ok(part) => this.part = Some(part),
-                        // The chat was deleted or the file expired meanwhile.
                         // The answer has begun: the connection is cut, and
                         // the client sees fewer bytes than were promised.
                         Err(e) => {
-                            tracing::warn!(error = e.message, "a download stopped half-way");
                             this.left = 0;
-                            return Poll::Ready(Some(Err(std::io::Error::other(e.message))));
+                            return Poll::Ready(Some(Err(e)));
                         }
                     }
                 }

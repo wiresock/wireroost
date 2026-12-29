@@ -37,7 +37,7 @@ impl TestDb {
     fn download(&mut self, chat: &str, id: i64) -> Result<Vec<u8>, ApiError> {
         let (file, mut data) = attachment(&mut self.conn, chat, id)?;
         while (data.len() as i64) < file.size {
-            let part = attachment_part(&self.conn, id, data.len() as u64)?;
+            let part = attachment_part(&self.conn, id, data.len() as u64)?.expect("it is there");
             assert!(!part.is_empty() && part.len() <= ATTACHMENT_PART);
             data.extend(part);
         }
@@ -343,7 +343,8 @@ fn files_go_with_their_chat_and_ids_are_not_given_again() {
             StatusCode::NOT_FOUND
         );
         // A download that was under way.
-        assert!(attachment_part(&db.conn, f.id, 0).is_err());
+        // Not an error: a download under way learns that the file is gone.
+        assert!(attachment_part(&db.conn, f.id, 0).unwrap().is_none());
     }
     // The chat made again under the same name does not get the old files.
     db.send(db.with_file("c", BUILDER, "new.bin", b"new"));
