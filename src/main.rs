@@ -964,6 +964,10 @@ fn wait_for(thread: std::thread::JoinHandle<()>, limit: std::time::Duration) -> 
 /// One more case: a server that outlived its terminal. A background job with
 /// its log in a file is not signalled when the shell exits, keeps working, and
 /// a SIGHUP it gets later is an operator's again. See `meaning_of_sighup`.
+///
+/// A server under `nohup` is to outlive its terminal in any case. `nohup`
+/// takes all three streams off the terminal on Linux; on macOS it leaves the
+/// standard input there, which says nothing then (see `under_nohup`).
 #[derive(Clone, Copy)]
 struct Terminals {
     stdin: bool,
@@ -972,10 +976,12 @@ struct Terminals {
 }
 
 impl Terminals {
+    /// To be called before the server has a handler for SIGHUP.
     fn at_startup() -> Terminals {
         use std::io::IsTerminal;
+        let input_stays_on_terminal = cfg!(not(target_os = "linux")) && under_nohup();
         Terminals {
-            stdin: std::io::stdin().is_terminal(),
+            stdin: std::io::stdin().is_terminal() && !input_stays_on_terminal,
             stdout: std::io::stdout().is_terminal(),
             stderr: std::io::stderr().is_terminal(),
         }
@@ -1004,6 +1010,19 @@ impl Terminals {
         if !self.log_gone() {
             tracing::info!("the terminal the server was started from was closed: stopping");
         }
+    }
+}
+
+/// Whether the server was started with SIGHUP ignored, which is what `nohup`
+/// does. The handler of the server takes the place of that, so this holds
+/// only until there is one.
+fn under_nohup() -> bool {
+    // SAFETY: `current` is a zeroed struct for the call to fill, and without
+    // a new action the call changes nothing.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
     }
 }
 

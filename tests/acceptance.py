@@ -3196,6 +3196,78 @@ def e_terminal_outlived(srv):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class NohupJob(BackgroundJob):
+    """A server started in a terminal as `nohup wireroost serve > server.log 2>&1 &`. The "shell" stays until the
+    terminal is closed; it then passes the hangup on to the job, as a shell does, and goes."""
+
+    def __init__(self, srv, workdir):
+        self.own = Server(srv.binary, srv.runner, workdir)
+        cmd = ["nohup"] + srv.runner + [srv.binary, "serve", "--config", self.own.cfg_path]
+        told, tell = os.pipe()
+        self.shell, self.master = pty.fork()
+        if self.shell == 0:
+            try:
+                job = os.fork()
+                if job == 0:
+                    os.setpgid(0, 0)
+                    log = os.open(self.own.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    os.dup2(log, 1)
+                    os.dup2(log, 2)         # the input is on the terminal: what becomes of it is up to nohup
+                    os.execvpe(cmd[0], cmd, dict(os.environ, NO_COLOR="1"))
+
+                def hangup(*_):
+                    os.kill(job, signal.SIGHUP)
+                    time.sleep(0.5)         # the job looks at its terminal while the shell is still there
+                    os._exit(0)
+
+                signal.signal(signal.SIGHUP, hangup)
+                os.write(tell, str(job).encode())
+                while True:
+                    signal.pause()
+            finally:
+                os._exit(1)
+        os.close(tell)
+        self.pid = int(os.read(told, 32))
+        os.close(told)
+
+    def close_terminal(self):
+        super().close_terminal()
+        if self.shell is not None:
+            os.waitpid(self.shell, 0)
+            self.shell = None
+
+
+@scenario("A server started with nohup in a terminal, its log in a file: it goes on when the terminal is closed and "
+          "the shell passes the hangup on; a SIGHUP reloads the participants, also right after that")
+def e_terminal_nohup(srv):
+    if not shutil.which("nohup"):
+        raise Skip("nohup is not installed")
+    work = tempfile.mkdtemp(prefix="wireroost-nohup-")
+    job = NohupJob(srv, work)
+    own = job.own
+    try:
+        wait_until("the server under nohup answers", lambda: port_open(own.port))
+        lab = own.client("lab/tester")
+        first = lab.send("nohup", "while the terminal was open")
+        assert 'why="SIGHUP"' not in job.log(), job.log()
+        job.close_terminal()
+        # In the first seconds a signal would be taken for the hangup if the server went by its terminal.
+        token = add_participant(own, "mac/guest")
+        os.kill(job.pid, signal.SIGHUP)
+        wait_until("the new token is accepted", lambda: Client(own.port, token).json("GET", "/chats")[0] == 200)
+        assert job.running() and "the terminal the server was started from was closed" not in job.log(), job.log()
+        second = lab.send("nohup", "after the terminal was closed")
+        status, data = own.client(OWNER).history("nohup")
+        assert status == 200 and [m["id"] for m in data["messages"]] == [first, second], (status, data)
+        os.kill(job.pid, signal.SIGTERM)
+        wait_until("the server stops on SIGTERM", lambda: not job.running(), timeout=15)
+        assert "stop signal received" in job.log(), job.log()
+    finally:
+        job.kill()
+        own.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 class TeePipeline:
     """A server started in a terminal as `wireroost serve | tee server.log`: the log goes through a pipe to `tee`,
     the input and the error stream stay on the terminal. The "shell" passes a hangup on to both programs, as a
@@ -7944,7 +8016,7 @@ def main():
                      e_inbox, e_inbox_wait, e_readers_requests, e_search, e_text_format,
                      e_storage, e_storage_reclaim, e_full_disk, e_timeouts, e_bounds, e_large_downloads, e_dropped_sender,
                      e_participant_commands, e_live_add, e_live_remove, e_reload_invalid, e_slow_edit, e_terminal,
-                     e_terminal_outlived, e_terminal_tee, e_served_wrappers, e_setup_address, e_help_address,
+                     e_terminal_outlived, e_terminal_nohup, e_terminal_tee, e_served_wrappers, e_setup_address, e_help_address,
                      e_setup_sh, e_setup_ps, e_log, e_session, e_manage_participants, e_two_servers, e_one_store_one_server]
         for kind in ("sh", "ps1"):
             scenarios += [for_wrapper(fn, kind) for fn in (e_wrapper, e_wrapper_read, e_wrapper_args,

@@ -16,7 +16,7 @@ python3 tests/acceptance.py target/release/wireroost --no-skip   # the same; a s
 ```
 
 `tests/acceptance.py` starts the server on a free port with a temporary configuration and goes
-through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 83
+through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 84
 more checks: a new participant and the `skipped` field (requests addressed to a newcomer long
 before the tail come first, page by page, with the inbox in agreement; `start_at=end` passes
 over them; a participant who waited in an empty chat keeps that position across a server
@@ -62,7 +62,7 @@ connection, the
 `add`, `remove` and `list` commands, a participant added and a participant removed while the
 server runs, a configuration that cannot be used during a reload, a configuration written in
 place piece by piece, a server started in a terminal that is then closed, a server left in
-the background that outlives its terminal, a server whose log is piped to `tee`, the wrappers
+the background that outlives its terminal, a server under `nohup`, a server whose log is piped to `tee`, the wrappers
 served byte for byte, the server address in the setup commands (`--url`, `public_url`, `listen`,
 the placeholder, a `public_url` that is not an address under a running server), the server
 address in `GET /help` (`public_url` set, changed and broken under a running server and at
