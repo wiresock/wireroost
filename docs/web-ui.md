@@ -86,7 +86,8 @@ answered nothing (no answer, or the `502` or `504` of a proxy in front of it) an
 next poll that gets an answer; a screen reader announces it. Every request of the page has a
 time limit of 20 seconds, so one that is never answered does not stop the polls: the page goes
 on asking every 3 seconds, whatever became of the poll before. A long message gets more time
-to be sent (up to two minutes more for 1 MiB), and the download behind "Show in full" is not
+to be sent (up to two minutes more for 1 MiB, and for a file a second more for
+every 64 KiB), and the download behind "Show in full" is not
 cut once its answer has begun. The error lines of the sign-in form and of the composer are
 announced to a screen reader too.
 
@@ -164,23 +165,34 @@ composer whose first message creates it again, so it keeps its address. "Copy li
 copies the link to the open chat; over plain HTTP, where browsers do not let a page write to the
 clipboard, it shows the link to copy by hand.
 
-**Drafts.** Each chat keeps its own draft while another chat is open: the text, the recipient,
-the type, the message it replies to, the `Idempotency-Key` of the send attempt and its error
-line. A send that finishes later clears only the draft it came from, and only if it was not
+**Files.** "Attach a file" next to "Send" puts one [small file](http-api.md#attachments) into the
+message. It shows with its name and its size, and × takes it out again. The message goes with its
+text or with the file alone. The page reads the file when it is chosen, so what is sent is the file
+as it was then, and refuses one that is empty or larger than the server takes. The button is not
+there when the server takes no files.
+
+A message with a file shows its name, its size and its SHA-256 under the text. The name saves the
+file. The page never shows what is in a file, neither a picture nor a text: the bytes come through
+the same request as everything else on the page, and the browser gets them as a download of no
+particular type. A file that was removed for its age keeps its line without the link.
+
+**Drafts.** Each chat keeps its own draft while another chat is open: the text, the file, the
+recipient, the type, the message it replies to, the `Idempotency-Key` of the send attempt and its
+error line. A send that finishes later clears only the draft it came from, and only if it was not
 edited since; a late failure speaks only for a draft that has not moved on. A draft remembers a
-message it saw in its chat. When the chat is opened again and that message is gone, because
-the chat was deleted elsewhere, or deleted and created again, the draft is dropped with its
-reply, instead of bringing back a reply to a message the chat no longer has. What the user
-types while the chat is loading is not lost: a draft edited since the chat was opened keeps its
-text and loses only the reference to the old message, which the error line names. The check
-waits for the first page of the chat that comes: when the first request fails, the poll that
-later brings the page makes it. When the page alone cannot tell (the message the draft
-remembers is older than the page) and the request that asks for that message fails, the draft
-is kept as it is, with the message it remembers, and the check is made again at the next poll
-or the next opening of the chat. Such a check keeps the state the draft had when it began, also
-across switches to other chats: when it finds the chat changed, text typed since stays, the
-reply is removed only if it is still the reply from before, and a reply picked in the
-conversation now on the screen stays. After the check the draft remembers that conversation. A chat that did not exist yet when its draft was written keeps
+message it saw in its chat. When the chat is opened again and that message is gone, because the
+chat was deleted elsewhere, or deleted and created again, the draft is dropped with its reply,
+instead of bringing back a reply to a message the chat no longer has. What the user types while the
+chat is loading is not lost: a draft edited since the chat was opened keeps its text and loses only
+the reference to the old message, which the error line names. The check waits for the first page of
+the chat that comes: when the first request fails, the poll that later brings the page makes it.
+When the page alone cannot tell (the message the draft remembers is older than the page) and the
+request that asks for that message fails, the draft is kept as it is, with the message it
+remembers, and the check is made again at the next poll or the next opening of the chat. Such a
+check keeps the state the draft had when it began, also across switches to other chats: when it
+finds the chat changed, text typed since stays, the reply is removed only if it is still the reply
+from before, and a reply picked in the conversation now on the screen stays. After the check the
+draft remembers that conversation. A chat that did not exist yet when its draft was written keeps
 the draft.
 
 The open chat is checked too: each poll asks for the messages from the last one shown on, so

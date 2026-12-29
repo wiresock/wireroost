@@ -11,7 +11,8 @@
 // ui-logs-<run>, ui-calm-<run>, ui-slow-<run>, ui-well-<run>, ui-dead-<n>-<run>, ui-talk-<run>,
 // ui-stream-<run>, ui-side-<run>, ui-more-<run>, ui-allow-<run>, ui-stay-<run>,
 // ui-stay-other-<run>, ui-left-<run>, ui-left-new-<run>, ui-lost-<run>, ui-below-<run>,
-// ui-scroll-<run>, ui-follow-<run>, ui-jump-near-<run>, ui-jump-far-<run>, ui-many-<run>), waits in
+// ui-scroll-<run>, ui-follow-<run>, ui-jump-near-<run>, ui-jump-far-<run>, ui-many-<run>,
+// ui-file-<run>, ui-file-other-<run>), waits in
 // ui-wait-<run> as the agent, and takes
 // the participants' names and their number from GET /agents. It adds ui/agent-<run>,
 // ui/boss-<run>, ui/alpha-<run>, ui/beta-<run>, ui/scoped-<run>, ui/rival-<run>, ui/stay-<run>,
@@ -96,6 +97,8 @@ async function until(fn, what, ms = 8000) {
         return answer.then(r => { window.__answers.push({ url: String(input), status: r.status }); return r; });
       };
       window.Element.prototype.scrollIntoView = function () {};
+      // Every browser has these; not every jsdom gives them to the page.
+      for (const [name, part] of Object.entries({ TextEncoder, TextDecoder })) if (!window[name]) window[name] = part;
       window.prompt = () => window.__promptAnswer;
       window.alert = msg => { window.__alert = msg; };
       // Every write to localStorage or sessionStorage is recorded.
@@ -3899,6 +3902,142 @@ async function until(fn, what, ms = 8000) {
     assert.deepStrictEqual(shown(), ids.slice(-400));
     w.close();
     await dropChats(chat);
+  }
+  // Files. "Attach a file" puts one into the draft of the chat; it goes with the message, with a
+  // text or without one, and is sent once also when an answer is lost. A message shows the name,
+  // the size and the SHA-256 of its file as text; the name saves the file, and the page shows
+  // nothing of what is in it.
+  {
+    const chat = "ui-file-" + run, other = "ui-file-other-" + run;
+    await post(chat, "before the files"); await post(other, "another chat");
+    const saved = [];
+    const { w, at, send } = await tabOf("#chat=" + chat, w => {
+      w.URL.createObjectURL = blob => { saved.push({ blob }); return "blob:test/" + saved.length; };
+      w.URL.revokeObjectURL = () => {};
+      const click = w.HTMLAnchorElement.prototype.click;
+      w.HTMLAnchorElement.prototype.click = function () {
+        if (!this.href.startsWith("blob:")) return click.call(this);
+        Object.assign(saved[saved.length - 1], { name: this.download, href: this.href, inPage: this.isConnected });
+      };
+    });
+    const files = () => [...w.document.querySelectorAll("#feed .msg .file")];
+    const say = () => at("send-error").textContent, chip = () => at("file-chip").style.display === "none" ? null : at("file-label").textContent;
+    const choose = (name, bytes) => {
+      Object.defineProperty(at("attach-input"), "files", { configurable: true, value: [new w.File([bytes], name)] });
+      at("attach-input").dispatchEvent(new w.Event("change", { bubbles: true }));
+    };
+    const write = text => { at("text").value = text; at("text").dispatchEvent(new w.Event("input", { bubbles: true })); };
+    const there = async () => (await (await agent(`/c/${chat}?limit=50`)).json()).messages;
+    await until(() => at("feed").textContent.includes("before the files") && !at("attach").hidden, "the chat and the button");
+    let asked = 0;
+    at("attach-input").click = () => { asked++; };
+    at("attach").click();
+    assert.deepStrictEqual([asked, chip(), at("attach-input").hidden], [1, null, true]);
+
+    // Without a text: the message names the file. Bytes of every kind, a name with markup in it.
+    const bytes = Uint8Array.from({ length: 70000 }, (_, i) => (i * 7) % 256);
+    const sha = b => require("crypto").createHash("sha256").update(b).digest("hex");
+    choose("отчёт <img src=x onerror=window.__xss=1>.html", bytes);
+    assert.strictEqual(chip(), "отчёт <img src=x onerror=window.__xss=1>.html (68.4 KiB)");
+    await sleep(100);
+    send(at("composer"));
+    assert.ok(chip().startsWith("Sending "), chip());
+    await until(() => files().length === 1, "the file in the feed");
+    let [m] = (await there()).slice(-1);
+    const name = m.attachments[0].name;
+    assert.deepStrictEqual([m.text, m.attachments[0].size, m.attachments[0].sha256], ["Attached: " + name, 70000, sha(bytes)]);
+    assert.deepStrictEqual([chip(), say(), at("text").value], [null, "", ""]);
+    const [shown] = files(), link = shown.querySelector("a");
+    assert.strictEqual(shown.textContent, name + " 68.4 KiB · SHA-256 " + sha(bytes));
+    assert.deepStrictEqual([link.textContent, link.getAttribute("href"), link.download], [name, m.attachments[0].url, name]);
+    assert.deepStrictEqual([shown.querySelector("img, script, iframe, object, embed, video, audio"), w.__xss], [null, undefined]);
+
+    // The name saves the file, as bytes of no type; the feed stays as it is.
+    link.dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true }));
+    await until(() => saved.length === 1 && saved[0].name, "the file saved");
+    assert.deepStrictEqual([saved[0].name, saved[0].blob.type, saved[0].blob.size, saved[0].inPage], [name, "application/octet-stream", 70000, false]);
+    await until(() => shown.textContent.endsWith(sha(bytes)), "the end of the download");
+    assert.strictEqual(files().length, 1);
+
+    // With a text, a recipient and a type; the first answer is lost, and the second send stores nothing.
+    at("to").value = agentName; at("to").dispatchEvent(new w.Event("change"));
+    at("kind").value = "result"; at("kind").dispatchEvent(new w.Event("change"));
+    write("с текстом\nв две строки");
+    choose("log.bin", Uint8Array.of(0, 255, 10, 13));
+    await sleep(100);
+    const sent = [];
+    w.__fetchHook = (url, init) => {
+      if (init.method !== "POST" || !url.includes("/attachments")) return undefined;
+      sent.push([url, init.headers["Idempotency-Key"]]);
+      const answer = realFetch(url, init, w);
+      return sent.length === 1 ? answer.then(() => Promise.reject(new w.TypeError("Failed to fetch"))) : answer;
+    };
+    send(at("composer"));
+    await until(() => say() === "Not sent: the server is unreachable. Sending again will not create a duplicate.", "the lost answer");
+    assert.strictEqual(chip(), "log.bin (4 bytes)");
+    // Another chat has a draft of its own, without the file.
+    at("new-chat-name").value = other; send(at("new-chat"));
+    await until(() => at("feed").textContent.includes("another chat"), "the other chat");
+    assert.deepStrictEqual([chip(), at("text").value], [null, ""]);
+    at("new-chat-name").value = chat; send(at("new-chat"));
+    await until(() => files().length === 2, "the chat again");
+    assert.deepStrictEqual([chip(), at("text").value], ["log.bin (4 bytes)", "с текстом\nв две строки"]);
+    send(at("composer"));
+    await until(() => chip() === null && at("text").value === "", "the send repeated");
+    w.__fetchHook = null;
+    assert.ok(sent.length === 2 && sent[0][1] === sent[1][1] && sent[0][0] === sent[1][0], JSON.stringify(sent));
+    assert.ok(sent[0][0].includes("name=log.bin") && !sent[0][0].includes(encodeURIComponent("с")), sent[0][0]);
+    [m] = (await there()).slice(-1);
+    assert.deepStrictEqual([(await there()).length, m.text, m.to, m.type, m.attachments[0].sha256],
+      [3, "с текстом\nв две строки", agentName, "result", sha(Uint8Array.of(0, 255, 10, 13))]);
+
+    // A file that cannot go is refused at once, and one that was chosen can be taken back.
+    choose("big.iso", new Uint8Array(4 * 1024 * 1024 + 1));
+    assert.ok(say().startsWith("Not attached: big.iso has 4.0 MiB, and this server takes files up to 4 MiB."), say());
+    choose("nothing", new Uint8Array(0));
+    assert.deepStrictEqual([chip(), say()], [null, "Not attached: nothing is empty, or is not a file."]);
+    choose("fine.txt", Uint8Array.of(1));
+    assert.deepStrictEqual([chip(), say()], ["fine.txt (1 byte)", ""]);
+    at("file-clear").click();
+    assert.strictEqual(chip(), null);
+    send(at("composer"));                                          // neither a text nor a file: nothing to send
+    // What the server refuses stays in the composer with its words.
+    choose("full.bin", Uint8Array.of(1, 2));
+    await sleep(100);
+    w.__fetchHook = (url, init) => init.method === "POST" && url.includes("/attachments")
+      ? Promise.resolve(new Response('{"error":"no room for files"}', { status: 507 })) : undefined;
+    send(at("composer"));
+    await until(() => say() === "Not sent: no room for files", "the refusal");
+    assert.strictEqual(chip(), "full.bin (2 bytes)");
+    at("file-clear").click();
+    assert.strictEqual((await there()).length, 3);
+
+    // A download that fails says why, and works again; a file that is gone has no link.
+    w.__fetchHook = url => url === m.attachments[0].url ? Promise.resolve(new Response('{"error":"it is gone"}', { status: 410 })) : undefined;
+    const second = files()[1];
+    const get = () => second.querySelector("a").dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true }));
+    get();
+    await until(() => second.textContent.endsWith(" · Could not download: it is gone"), "the failed download");
+    w.__fetchHook = null;
+    get();
+    await until(() => saved.length === 2 && saved[1].name === "log.bin", "the download after it");
+    w.__fetchHook = (url, init) => (init.method || "GET") === "GET" && pathOf(url) === "/c/" + chat && url.includes("after=")
+      ? realFetch(url, init, w).then(r => r.json()).then(page => {
+        for (const x of page.messages) for (const f of x.attachments || []) f.expired = true;
+        return new Response(JSON.stringify(page), { status: 200 });
+      }) : undefined;
+    await agent(`/c/${chat}/attachments?name=old.txt`, { method: "POST", body: "old" });
+    await until(() => files().length === 3, "the file that is gone", 10000);
+    assert.ok(!files()[2].querySelector("a") && files()[2].textContent.endsWith(" · no longer on the server"), files()[2].textContent);
+    w.__fetchHook = null;
+    // A server that takes no files, or an older one that does not say: no button.
+    w.__fetchHook = (url, init) => url === "/chats" ? realFetch(url, init, w).then(r => r.json()).then(c => {
+      delete c.storage.attachment_max_mb;
+      return new Response(JSON.stringify(c), { status: 200 });
+    }) : undefined;
+    await until(() => at("attach").hidden, "no button", 15000);
+    w.close();
+    await dropChats(chat, other);
   }
   console.log("page: all checks passed");
   process.exit(0);

@@ -5,6 +5,7 @@
 mod names;
 
 mod api;
+mod attachment;
 mod config;
 mod db;
 mod error;
@@ -585,6 +586,7 @@ fn check(path: PathBuf) -> Result<(), String> {
     if let Some(url) = &public_url {
         said.push_str(&format!("Address for the agents (public_url): {url}\n"));
     }
+    said.push_str(&attachment_summary(&cfg));
     for e in &participants {
         let owner = if e.participant.owner { " (owner)" } else { "" };
         said.push_str(&format!(
@@ -594,10 +596,29 @@ fn check(path: PathBuf) -> Result<(), String> {
         ));
     }
     report(&said);
-    if let Some(advice) = cfg.advice() {
-        print_warnings(&[advice]);
-    }
+    let remarks: Vec<String> = cfg
+        .advice()
+        .into_iter()
+        .chain(db::schema_remark(&cfg.db_path))
+        .collect();
+    print_warnings(&remarks);
     Ok(())
+}
+
+/// The line of `check` about the files that messages carry.
+fn attachment_summary(cfg: &config::Config) -> String {
+    if cfg.attachment_max_mb == 0 {
+        return "Attachments: not accepted (attachment_max_mb = 0)\n".to_owned();
+    }
+    let kept = match cfg.attachment_max_age_days {
+        0 => "kept as long as their messages".to_owned(),
+        1 => "kept for 1 day".to_owned(),
+        days => format!("kept for {days} days"),
+    };
+    format!(
+        "Attachments: up to {} MiB each, {} MiB together, {kept}\n",
+        cfg.attachment_max_mb, cfg.attachment_total_mb
+    )
 }
 
 /// The arguments of `backup`: the configuration and OUTPUT, in either order.
@@ -833,6 +854,9 @@ fn serve(path: PathBuf) -> Result<(), String> {
     let state = api::AppState::with_managed(&cfg, db, managed, store);
     // Before the first request and before the first reload of the participants.
     runtime.block_on(state.restore_statuses());
+    if cfg.attachment_max_age_days > 0 {
+        runtime.spawn(api::keep_expiring(std::sync::Arc::downgrade(&state)));
+    }
     let app = api::router(state.clone());
     let reload_thread = start_reloader(&path, &cfg, stamp, state, reload_wakeups)?;
     let read_timeout = std::time::Duration::from_secs(cfg.read_timeout_secs);

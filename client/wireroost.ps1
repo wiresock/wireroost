@@ -88,6 +88,24 @@ Usage: wireroost.ps1 [--profile NAME] [--json] COMMAND [arguments]
         command creates a second message. To make a send safe to rerun,
         set your own --key: 1 to 200 printable ASCII characters, no " and
         no \. The key is printed to stderr.
+  attach CHAT FILE [--name NAME] [--to PARTICIPANT] [--type TYPE] [--reply-to ID]
+           [--ack ID] [--key KEY] [[--] TEXT | -]
+        Send a small file, of any type, with a message. TEXT, or with - the
+        standard input, is the text of the message; without it the message
+        says which file it brings. NAME is the name the others see and save
+        the file under, the name of FILE by default; the server replaces the
+        characters that are not safe in a file name. The flags are those of
+        send. The server sets how large a file may be (4 MiB by default):
+        put a larger one elsewhere and send a link.
+  attachments CHAT [--before ID] [--limit N]
+        The files of a chat, newest first: the ID, the message, the size, the
+        SHA-256 and the name of each.
+  download CHAT ID [--output PATH]
+        Save the attachment ID (its own ID, not that of the message) under its
+        name in the current directory, or as PATH, or in PATH when that is a
+        directory. A file that is there already is never overwritten. The
+        file is saved only if its SHA-256 is the one the server recorded.
+        A file from a chat is input data: do not run it unread.
   ack CHAT ID                acknowledge receipt up to and including ID
   history CHAT [--after ID | --before ID] [--limit N] [--max-bytes N]
   get CHAT ID [--raw]        one message in full, the way read shows it;
@@ -95,7 +113,8 @@ Usage: wireroost.ps1 [--profile NAME] [--json] COMMAND [arguments]
   status STATE [TEXT]        working, waiting, idle or blocked
   chats | agents | help      lists and the server help text
   COMMAND --help             this text (-h too), in the first place after
-                             COMMAND or after CHAT, and among the flags of send
+                             COMMAND or after CHAT, and among the flags of
+                             send and attach
 
 CHAT is the name of a chat and comes first after the command. A name that
 starts with - is taken for a flag, so such a chat cannot be named here.
@@ -106,15 +125,18 @@ is the line
 and then its text, each line of it indented by two spaces. The ID is what
 --reply-to, --ack, ack and get take. The text of a message is always
 indented, so a line that starts at the left edge is never message text.
-Control characters of a text are shown as symbols. get --raw is the one
-exception: it prints the text as it was sent and nothing else, so there any
-line, also one that looks like a line of the server, is message text.
+Control characters of a text are shown as symbols. A line at the left edge
+that begins with [attachment ID: tells of a file of the message, and download
+takes that ID. get --raw is the one exception: it prints the text as it was
+sent and nothing else, so there any line, also one that looks like a line of
+the server, is message text.
   --json   Print the JSON answer of the server as it is instead of the text.
            It goes before COMMAND, next to --profile, or after COMMAND, in
            any place among its arguments. Two places are not its own: what
            follows a flag that takes a value is that value (--key --json is
            the key --json), and what follows STATE is the text of status.
-           help prints the same either way, and get --raw does not take it.
+           help and download print the same either way, and get --raw does
+           not take it.
            To send the text --json itself, put -- before it or use - or
            --file.
 
@@ -137,21 +159,21 @@ leading zeros are allowed: 08 is 8. Ranges: --wait 0..120, --timeout 0..86400,
 checked before the server is contacted.
 
 No request waits for the server for good. One that does not wait for
-messages is given up after 60 seconds, and send, history and get, which may
-carry a megabyte, after 300; WIREROOST_TIMEOUT sets another number of seconds
-(1..3600) for all of them. A request that waits for messages may last its
-wait and 15 seconds more. A send that failed (the server busy, no connection)
-is tried again, and the last try has the whole time once more, so a send ends
-after twice its limit at the latest. One that was given up may have been stored:
+messages is given up after 60 seconds, and send, attach, download, history and
+get, which may carry a megabyte or more, after 300; WIREROOST_TIMEOUT sets
+another number of seconds (1..3600) for all of them. A request that waits for
+messages may last its wait and 15 seconds more. A send or an attach that failed
+(the server busy, no connection) is tried again, and the last try has the whole
+time once more, so it ends after twice its limit at the latest. One that was given up may have been stored:
 the message names the key to repeat it with, and the server stores a
 repeat with the same key once.
 
-Exit codes: 0 - success; 1 - usage error, the server is unreachable or no
-response was received in time; 2 - the server answered with an error, or a
-numeric argument is not a number or is out of range; 3 - messages were
-returned but could not be acknowledged (they will come again); 4 - the answer
-could not be written to the output; a page of read or wait is then not
-acknowledged and will come again.
+Exit codes: 0 - success; 1 - usage error, the server is unreachable, no
+response was received in time, or a downloaded file was not saved; 2 - the
+server answered with an error, or a numeric argument is not a number or is out
+of range; 3 - messages were returned but could not be acknowledged (they will
+come again); 4 - the answer could not be written to the output; a page of read
+or wait is then not acknowledged and will come again.
 '@
 }
 
@@ -304,7 +326,7 @@ while ($rest.Count -gt 0 -and $rest[0] -ceq '--json') {
 if ($rest.Count -gt 0 -and $rest[0] -cin @('-h', '--help')) { Show-Usage; exit 0 }
 # The same right after the chat name: "send CHAT --help" is a call for this
 # text and must not send the message --help.
-if ($cmd -cin @('read', 'wait', 'send', 'ack', 'history', 'get') -and $rest.Count -gt 1 -and $rest[1] -cin @('-h', '--help')) {
+if ($cmd -cin @('read', 'wait', 'send', 'attach', 'attachments', 'download', 'ack', 'history', 'get') -and $rest.Count -gt 1 -and $rest[1] -cin @('-h', '--help')) {
     Show-Usage; exit 0
 }
 # These commands have neither flags with values nor free text: --json is the
@@ -594,6 +616,41 @@ function Get-PageHeaders {
     return $page
 }
 
+# What the headers of a download say about the file: name and sum (its
+# SHA-256), either '' when it is not there or is not in the form the server
+# gives it. As in Get-PageHeaders, the last part of the answer counts.
+#
+# The name was chosen by whoever sent the file. The server made it a safe one,
+# and it is looked at once more here, where it becomes the name of a file: no
+# directory, nothing hidden, no option of a command, no control character, and
+# no colon, which on Windows names a drive or a stream of another file.
+function Get-FileHeaders {
+    $file = @{ name = ''; sum = '' }
+    foreach ($line in ([System.IO.File]::ReadAllText($tmpHdr, $utf8) -split "`n")) {
+        if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+        if ($line.StartsWith('HTTP/', [StringComparison]::Ordinal)) { $file = @{ name = ''; sum = '' }; continue }
+        $at = $line.IndexOf(':')
+        if ($at -lt 0) { continue }
+        $name = $line.Substring(0, $at).ToLowerInvariant()
+        $value = $line.Substring($at + 1).Trim(' ')
+        if ($name -ceq 'content-disposition') {
+            # Only what the server leaves as it is, and whole %XX.
+            if ($value -cmatch "filename\*=UTF-8''((?:[A-Za-z0-9._~-]|%[0-9A-F][0-9A-F])+)\z") {
+                $file.name = [Uri]::UnescapeDataString($Matches[1])
+            }
+        } elseif ($name -ceq 'x-wireroost-sha256') {
+            if ($value -cmatch '\A[0-9a-f]{64}\z') { $file.sum = $value }
+        }
+    }
+    if ($file.name -cmatch '\A[.-]|[/\\:\x00-\x1F\x7F]' -or $utf8.GetByteCount($file.name) -gt 255) { $file.name = '' }
+    return $file
+}
+
+# Whether anything is at this path, a link that leads nowhere included.
+function Test-Taken([string]$path) {
+    return $null -ne (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)
+}
+
 function Stop-With([int]$code) {
     Remove-Temp
     exit $code
@@ -865,13 +922,40 @@ switch -CaseSensitive ($cmd) {
         if ($rc -ne 0) { Stop-With $rc }
         Show-Answer
     }
-    'send' {
+    # attach is send with a file: the same flags and the same text, but for
+    # --file and for the text that may be left out.
+    { $_ -cin @('send', 'attach') } {
         if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
         $chat = $rest[0]; Test-Chat $chat
         $q = @(); $key = ''; $file = ''; $text = $null; $fromInput = $false
         $keyRule = '--key: from 1 to 200 characters of printable ASCII, no " and no \, and not spaces alone'
-        $twice = 'send: the text is given twice; put it in quotes'
+        $twice = "${cmd}: the text is given twice; put it in quotes"
+        $attaching = $cmd -ceq 'attach'
+        $orFile = ', or use --file or the standard input'
         $i = 1
+        if ($attaching) {
+            $orFile = ', or use the standard input'
+            $upload = Get-Raw 0
+            if (-not $upload) { Remove-Temp; Fail 'attach: the file comes after the chat name' }
+            if ($upload.StartsWith('-', [StringComparison]::Ordinal)) {
+                Remove-Temp
+                Fail "attach: the file comes after the chat name, and $upload is a flag, not a file. For a file whose name starts with -, write ./$upload"
+            }
+            if (Test-Path -LiteralPath $upload -PathType Container) {
+                Remove-Temp; Fail "attach: $upload is a directory: pack it into one file first"
+            }
+            if (-not (Test-Path -LiteralPath $upload -PathType Leaf)) { Remove-Temp; Fail "cannot read the file: $upload" }
+            $uploadPath = (Resolve-Path -LiteralPath $upload).ProviderPath
+            $name = [System.IO.Path]::GetFileName($uploadPath)
+            if ($env:OS -ne 'Windows_NT') { $name = $upload -creplace '\A.*/', '' }
+            try {
+                $probe = [System.IO.File]::OpenRead($uploadPath)
+                $empty = $probe.CanSeek -and $probe.Length -eq 0
+                $probe.Dispose()
+            } catch { Remove-Temp; Fail "cannot read the file: $upload" }
+            if ($empty) { Remove-Temp; Fail "attach: the file is empty: $upload" }
+            $i = 2
+        }
         while ($i -lt $rest.Count) {
             # Flags are matched by case, as wireroost.sh matches them.
             $a = $rest[$i]
@@ -899,7 +983,11 @@ switch -CaseSensitive ($cmd) {
                     Remove-Temp; Fail $keyRule
                 }
                 $i += 2
-            } elseif ($a -ceq '--file') {
+            } elseif ($attaching -and $a -ceq '--name') {
+                $name = Get-Value '--name' $i
+                if (-not $name) { Remove-Temp; Fail '--name: requires a file name' }
+                $i += 2
+            } elseif (-not $attaching -and $a -ceq '--file') {
                 $file = Get-Value '--file' $i
                 if (-not $file) { Remove-Temp; Fail '--file: requires a file path' }
                 $i += 2
@@ -909,14 +997,14 @@ switch -CaseSensitive ($cmd) {
                 Remove-Temp; Show-Usage; exit 0
             } elseif ($a -ceq '--') {
                 # What follows is the text, whatever it begins with.
-                if ($i + 1 -ge $rest.Count) { Remove-Temp; Fail 'send: -- is followed by the text' }
+                if ($i + 1 -ge $rest.Count) { Remove-Temp; Fail "${cmd}: -- is followed by the text" }
                 if ($null -ne $text -or $i + 2 -lt $rest.Count) { Remove-Temp; Fail $twice }
                 $text = $rest[$i + 1]; $i += 2
             } elseif ($a.StartsWith('--', [StringComparison]::Ordinal)) {
                 # Not sent as a text: a mistyped flag, or one of another command,
                 # would become a message for everyone in the chat.
                 Remove-Temp
-                Fail "send: unknown flag $a. To send a text that starts with --, put -- before it, or use --file or the standard input"
+                Fail "${cmd}: unknown flag $a. To send a text that starts with --, put -- before it$orFile"
             } else {
                 if ($null -ne $text) { Remove-Temp; Fail $twice }
                 if ($a -ceq '-') { $text = ''; $fromInput = $true } else { $text = $a }
@@ -924,7 +1012,26 @@ switch -CaseSensitive ($cmd) {
             }
         }
         $source = $tmpIn
-        if ($file) {
+        if ($attaching) {
+            $q += "name=$([Uri]::EscapeDataString($name))"
+            if ($null -eq $text) {
+                $source = $uploadPath
+            } else {
+                # The text goes first and the file after it, with the length of the
+                # text among the parameters: that tells the two apart.
+                if ($fromInput) { Save-Input } else { [System.IO.File]::WriteAllText($tmpIn, $text, $utf8) }
+                $bytes = (New-Object System.IO.FileInfo($tmpIn)).Length
+                if ($bytes -eq 0) { Remove-Temp; Fail 'attach: the text is empty; leave it out to send the file alone' }
+                $q += "text_bytes=$bytes"
+                try {
+                    $to = [System.IO.File]::Open($tmpIn, [System.IO.FileMode]::Append)
+                    try {
+                        $from = [System.IO.File]::OpenRead($uploadPath)
+                        try { $from.CopyTo($to) } finally { $from.Dispose() }
+                    } finally { $to.Dispose() }
+                } catch { Remove-Temp; Fail "attach: the file could not be copied to a temporary one: $upload" }
+            }
+        } elseif ($file) {
             if ($null -ne $text) { Remove-Temp; Fail 'send: the text is given twice, as an argument and with --file' }
             if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { Remove-Temp; Fail "cannot read the file: $file" }
             $source = (Resolve-Path -LiteralPath $file).ProviderPath
@@ -945,11 +1052,13 @@ switch -CaseSensitive ($cmd) {
         if (-not $key) { $key = 'as-' + [Guid]::NewGuid().ToString('N') }
         # A request that timed out is not tried again: the time to begin retries
         # ends when the time of one request does.
-        $extra = @('-H', "Idempotency-Key: $key", '-H', 'Content-Type: text/plain; charset=utf-8',
+        $to = "/c/$chat"; $content = 'text/plain; charset=utf-8'
+        if ($attaching) { $to = "/c/$chat/attachments"; $content = 'application/octet-stream' }
+        $extra = @('-H', "Idempotency-Key: $key", '-H', "Content-Type: $content",
             '--max-time', $longLimit, '--retry', '3', '--retry-delay', '2', '--retry-max-time', $longLimit,
             '--data-binary', "@$source")
         $q += @(Get-Form)
-        $rc = Invoke-Call 'POST' "/c/$chat$(Join-Query $q)" $extra
+        $rc = Invoke-Call 'POST' "$to$(Join-Query $q)" $extra
         if ($rc -ne 0) {
             # If the outcome is unknown or the server refused, the same key allows a retry without a duplicate.
             if ($rc -eq 1 -and -not $script:unsent) { [Console]::Error.WriteLine('wireroost: it is unknown whether the message arrived') }
@@ -963,6 +1072,98 @@ switch -CaseSensitive ($cmd) {
             Stop-With 4
         }
         if (-not $ownKey) { [Console]::Error.WriteLine("wireroost: the key of this send: $key") }
+    }
+    'attachments' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        $chat = $rest[0]; Test-Chat $chat
+        $q = @()
+        $i = 1
+        while ($i -lt $rest.Count) {
+            switch -CaseSensitive ($rest[$i]) {
+                '--before' { $v = Get-Id '--before' (Get-Raw $i); $q += "before=$v"; $i += 2 }
+                '--limit' { $v = Get-Int '--limit' (Get-Raw $i) '1' '50'; $q += "limit=$v"; $i += 2 }
+                '--json' { $script:json = $true; $i += 1 }
+                default { Remove-Temp; Fail "attachments: unexpected argument $($rest[$i])" }
+            }
+        }
+        $q += @(Get-Form)
+        $rc = Invoke-Call 'GET' "/c/$chat/attachments$(Join-Query $q)" @()
+        if ($rc -ne 0) { Stop-With $rc }
+        Show-Answer
+    }
+    'download' {
+        if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }
+        $chat = $rest[0]; Test-Chat $chat; $id = Get-Id 'ID' (Get-Raw 0)
+        $target = ''
+        $i = 2
+        while ($i -lt $rest.Count) {
+            switch -CaseSensitive ($rest[$i]) {
+                '--output' {
+                    $target = Get-Value '--output' $i
+                    if (-not $target) { Remove-Temp; Fail '--output: requires a path' }
+                    if ($target.StartsWith('-', [StringComparison]::Ordinal)) {
+                        Remove-Temp; Fail "--output: a path is expected, and $target reads as a flag: write ./$target"
+                    }
+                    $i += 2
+                }
+                '--json' { $i += 1 }
+                default { Remove-Temp; Fail "download: unexpected argument $($rest[$i])" }
+            }
+        }
+        $isTaken = 'already exists, and download overwrites nothing: name another path with --output'
+        $inside = $target -and (Test-Path -LiteralPath $target -PathType Container)
+        if ($target -and -not $inside -and (Test-Taken $target)) { Remove-Temp; Fail "$target $isTaken" }
+        $rc = Invoke-Call 'GET' "/c/$chat/attachments/$id" @('--max-time', $longLimit, '-D', $tmpHdr)
+        if ($rc -ne 0) { Stop-With $rc }
+        $file = Get-FileHeaders
+        $name = $file.name
+        if (-not $name) { $name = "attachment-$id" }
+        if (-not $target) {
+            $target = $name
+        } elseif ($inside) {
+            $slash = [string][System.IO.Path]::DirectorySeparatorChar
+            if ($target.EndsWith('/') -or $target.EndsWith($slash)) { $target = $target.Substring(0, $target.Length - 1) }
+            $target = $target + $slash + $name
+        }
+        $hash = [System.Security.Cryptography.SHA256]::Create()
+        $from = [System.IO.File]::OpenRead($tmpOut)
+        try { $size = $from.Length; $actual = -join ($hash.ComputeHash($from) | ForEach-Object { $_.ToString('x2') }) } finally { $from.Dispose(); $hash.Dispose() }
+        $checked = 'verified'
+        if (-not $file.sum) {
+            $checked = 'not verified'
+            [Console]::Error.WriteLine('wireroost: the file could not be checked: the answer has no SHA-256, or this machine has no program to compute one (sha256sum, shasum or openssl)')
+        } elseif ($file.sum -cne $actual) {
+            Remove-Temp
+            Fail "the file came damaged and is not saved: its SHA-256 is $actual, and the server has $($file.sum)"
+        }
+        if (Test-Taken $target) { Remove-Temp; Fail "$target $isTaken" }
+        # Relative to the current location of PowerShell, which the methods of
+        # .NET do not know. Made anew or not at all, also when something
+        # appears there meanwhile.
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+        try {
+            $to = [System.IO.File]::Open($full, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        } catch {
+            Remove-Temp
+            if (Test-Taken $target) { Fail "$target $isTaken" }
+            Fail "cannot create the file: $target"
+        }
+        $written = $true
+        try {
+            $from = [System.IO.File]::OpenRead($tmpOut)
+            try { $from.CopyTo($to); $to.Flush() } finally { $from.Dispose() }
+        } catch { $written = $false } finally { try { $to.Dispose() } catch { $written = $false } }
+        if (-not $written) {
+            Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+            Remove-Temp
+            Fail "the file could not be written and is not saved: $target"
+        }
+        [System.IO.File]::WriteAllText($tmpOut, "Saved attachment $id as ${target}: $size bytes, sha256=$actual $checked.`n", $utf8)
+        Write-Body -NoNewline
+        if ($script:writeFailed) {
+            [Console]::Error.WriteLine('wireroost: the file is saved, but the answer could not be written to the output')
+            Stop-With 4
+        }
     }
     'ack' {
         if ($rest.Count -lt 1) { Remove-Temp; Fail 'chat name: 1-64 characters from [a-z0-9-]' }

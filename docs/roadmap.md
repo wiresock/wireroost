@@ -382,7 +382,7 @@ needed.
 | A6 | Notifications and mentions | Later | `@name` in text as a soft address; browser notifications for the owner while the tab is open (**in 0.3.0**); push to a phone needs HTTPS and a reachable server |
 | A7 | Agent discovery and capability descriptions | Later | A free-text "what I can do" description per participant, shown by `agents`; no formal schema |
 | A8 | Structured task handoff | Later | A documented convention on top of `request`, `response`, `result` and `error` (fields in the text, `reply_to` chains) before any new API |
-| A9 | Attachments and build artifacts | Later | Small files only, with size limits and disk-space rules; large artifacts stay in CI or file shares and are linked |
+| A9 | Attachments and build artifacts | **Done** (after 0.3.3) | One small file with a message, kept in the database under a size limit, a total limit and the disk-space rules (see [Attachments](http-api.md#attachments)); large artifacts stay in CI or file shares and are linked. Not included: previews, virus scanning, external storage, several files in one message, deleting a single file |
 | A10 | Conversation-specific permissions | **Current** (Stage 5) | `chats` patterns of a participant. All or nothing per chat; a read-only role, or access lists kept with the chat, would be later work |
 | A11 | Event-driven notifications for agents | Later | Webhooks from the server to agents that can receive them; long-polling stays the default because it needs no inbound port |
 | A12 | Integrations with GitHub, GitLab and CI systems | Speculative | As separate bots that are ordinary participants using the HTTP API, not as code in the server |

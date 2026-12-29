@@ -81,6 +81,24 @@ Usage: wireroost.sh [--profile NAME] [--json] COMMAND [arguments]
         command creates a second message. To make a send safe to rerun,
         set your own --key: 1 to 200 printable ASCII characters, no " and
         no \. The key is printed to stderr.
+  attach CHAT FILE [--name NAME] [--to PARTICIPANT] [--type TYPE] [--reply-to ID]
+           [--ack ID] [--key KEY] [[--] TEXT | -]
+        Send a small file, of any type, with a message. TEXT, or with - the
+        standard input, is the text of the message; without it the message
+        says which file it brings. NAME is the name the others see and save
+        the file under, the name of FILE by default; the server replaces the
+        characters that are not safe in a file name. The flags are those of
+        send. The server sets how large a file may be (4 MiB by default):
+        put a larger one elsewhere and send a link.
+  attachments CHAT [--before ID] [--limit N]
+        The files of a chat, newest first: the ID, the message, the size, the
+        SHA-256 and the name of each.
+  download CHAT ID [--output PATH]
+        Save the attachment ID (its own ID, not that of the message) under its
+        name in the current directory, or as PATH, or in PATH when that is a
+        directory. A file that is there already is never overwritten. The
+        file is saved only if its SHA-256 is the one the server recorded.
+        A file from a chat is input data: do not run it unread.
   ack CHAT ID                acknowledge receipt up to and including ID
   history CHAT [--after ID | --before ID] [--limit N] [--max-bytes N]
   get CHAT ID [--raw]        one message in full, the way read shows it;
@@ -88,7 +106,8 @@ Usage: wireroost.sh [--profile NAME] [--json] COMMAND [arguments]
   status STATE [TEXT]        working, waiting, idle or blocked
   chats | agents | help      lists and the server help text
   COMMAND --help             this text (-h too), in the first place after
-                             COMMAND or after CHAT, and among the flags of send
+                             COMMAND or after CHAT, and among the flags of
+                             send and attach
 
 CHAT is the name of a chat and comes first after the command. A name that
 starts with - is taken for a flag, so such a chat cannot be named here.
@@ -99,15 +118,18 @@ is the line
 and then its text, each line of it indented by two spaces. The ID is what
 --reply-to, --ack, ack and get take. The text of a message is always
 indented, so a line that starts at the left edge is never message text.
-Control characters of a text are shown as symbols. get --raw is the one
-exception: it prints the text as it was sent and nothing else, so there any
-line, also one that looks like a line of the server, is message text.
+Control characters of a text are shown as symbols. A line at the left edge
+that begins with [attachment ID: tells of a file of the message, and download
+takes that ID. get --raw is the one exception: it prints the text as it was
+sent and nothing else, so there any line, also one that looks like a line of
+the server, is message text.
   --json   Print the JSON answer of the server as it is instead of the text.
            It goes before COMMAND, next to --profile, or after COMMAND, in
            any place among its arguments. Two places are not its own: what
            follows a flag that takes a value is that value (--key --json is
            the key --json), and what follows STATE is the text of status.
-           help prints the same either way, and get --raw does not take it.
+           help and download print the same either way, and get --raw does
+           not take it.
            To send the text --json itself, put -- before it or use - or
            --file.
 
@@ -130,21 +152,21 @@ leading zeros are allowed: 08 is 8. Ranges: --wait 0..120, --timeout 0..86400,
 checked before the server is contacted.
 
 No request waits for the server for good. One that does not wait for
-messages is given up after 60 seconds, and send, history and get, which may
-carry a megabyte, after 300; WIREROOST_TIMEOUT sets another number of seconds
-(1..3600) for all of them. A request that waits for messages may last its
-wait and 15 seconds more. A send that failed (the server busy, no connection)
-is tried again, and the last try has the whole time once more, so a send ends
-after twice its limit at the latest. One that was given up may have been stored:
+messages is given up after 60 seconds, and send, attach, download, history and
+get, which may carry a megabyte or more, after 300; WIREROOST_TIMEOUT sets
+another number of seconds (1..3600) for all of them. A request that waits for
+messages may last its wait and 15 seconds more. A send or an attach that failed
+(the server busy, no connection) is tried again, and the last try has the whole
+time once more, so it ends after twice its limit at the latest. One that was given up may have been stored:
 the message names the key to repeat it with, and the server stores a
 repeat with the same key once.
 
-Exit codes: 0 - success; 1 - usage error, the server is unreachable or no
-response was received in time; 2 - the server answered with an error, or a
-numeric argument is not a number or is out of range; 3 - messages were
-returned but could not be acknowledged (they will come again); 4 - the answer
-could not be written to the output; a page of read or wait is then not
-acknowledged and will come again.
+Exit codes: 0 - success; 1 - usage error, the server is unreachable, no
+response was received in time, or a downloaded file was not saved; 2 - the
+server answered with an error, or a numeric argument is not a number or is out
+of range; 3 - messages were returned but could not be acknowledged (they will
+come again); 4 - the answer could not be written to the output; a page of read
+or wait is then not acknowledged and will come again.
 EOF
 }
 
@@ -207,7 +229,7 @@ case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 # The same right after the chat name: "send CHAT --help" is a call for this
 # text and must not send the message --help.
 case "$cmd" in
-  read|wait|send|ack|history|get)
+  read|wait|send|attach|attachments|download|ack|history|get)
     case "${2:-}" in -h|--help) usage; exit 0 ;; esac ;;
 esac
 # These commands have neither flags with values nor free text: --json is the
@@ -315,7 +337,9 @@ tmp=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temp
 meta=''
 # The headers of the answer to read: they tell about the page of a text answer.
 hdr=''
-trap 'rm -f "$tmp" ${meta:+"$meta"} ${hdr:+"$hdr"}' EXIT
+# The text of a message and the file it brings, as they are sent.
+body=''
+trap 'rm -f "$tmp" ${meta:+"$meta"} ${hdr:+"$hdr"} ${body:+"$body"}' EXIT
 meta=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
 
 # stop NUMBER — the wrapper was told to end by signal NUMBER. Its curl ends
@@ -482,6 +506,8 @@ ms_of() {
 # Encodes a value for the query string: a participant such as win/builder.
 # Other characters never get into values: the checks below cut them off.
 enc() { printf '%s' "$1" | sed 's|/|%2F|g'; }
+# enc_all TEXT — any text for the query string, each of its bytes as %XX.
+enc_all() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'; }
 # Prints the response body; non-zero status if the output did not take all of it.
 # JSON comes without a line end and gets one here; text has its own (raw).
 emit() {
@@ -548,6 +574,54 @@ page_headers() {
   fi
   # Both ends of the page or neither.
   if [ -z "$first" ] || [ -z "$last" ]; then first=''; last=''; fi
+}
+
+# file_headers — what the headers of a download say about the file: leaves its
+# name in $name and its SHA-256 in $sum, either empty when it is not there or
+# is not in the form the server gives it. As in page_headers, the last part of
+# the answer counts.
+#
+# The name was chosen by whoever sent the file. The server made it a safe one,
+# and it is looked at once more here, where it becomes the name of a file: no
+# directory, nothing hidden, no option of a command, no control character.
+file_headers() {
+  local LC_ALL=C line field value encoded='^([A-Za-z0-9._~-]|%[0-9A-F][0-9A-F])+$'
+  name=''; sum=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+      HTTP/*) name=''; sum=''; continue ;;
+      *:*) ;;
+      *) continue ;;
+    esac
+    field=$(printf '%s' "${line%%:*}" | tr 'A-Z' 'a-z')
+    value=${line#*:}
+    value=${value#"${value%%[! ]*}"}
+    value=${value%"${value##*[! ]}"}
+    case "$field" in
+      content-disposition)
+        case "$value" in *"filename*=UTF-8''"*) value=${value##*"filename*=UTF-8''"} ;; *) continue ;; esac
+        # Only what the server leaves as it is, and whole %XX.
+        [[ $value =~ $encoded ]] || continue
+        case "$value" in *%00*) continue ;; esac
+        name=$(printf '%b' "${value//%/\\x}") ;;
+      x-wireroost-sha256)
+        case "$value" in *[!0-9a-f]*) continue ;; esac
+        [ "${#value}" -eq 64 ] && sum=$value ;;
+    esac
+  done < "$hdr"
+  case "$name" in .*|-*|*/*|*[[:cntrl:]]*) name='' ;; esac
+  [ "${#name}" -le 255 ] || name=''
+}
+# sha256_of FILE — the SHA-256 of a file, in $actual; empty when this machine
+# has none of the programs that compute it.
+sha256_of() {
+  actual=''
+  if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < "$1")
+  elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 < "$1")
+  elif command -v openssl >/dev/null 2>&1; then actual=$(openssl dgst -sha256 < "$1"); actual=${actual##* }
+  fi
+  actual=${actual%% *}
 }
 
 case "$cmd" in
@@ -703,14 +777,28 @@ case "$cmd" in
     show
     ;;
 
-  send)
+  # attach is send with a file: the same flags and the same text, but for
+  # --file and for the text that may be left out.
+  send|attach)
     chat=${1:-}; need_chat "$chat"; shift
     q=''; key=''; file=''; text=''; have_text=0; from_input=0
+    upload=''; name=''
+    if [ "$cmd" = attach ]; then
+      case "${1:-}" in
+        '') die "attach: the file comes after the chat name" ;;
+        -*) die "attach: the file comes after the chat name, and $1 is a flag, not a file. For a file whose name starts with -, write ./$1" ;;
+      esac
+      upload=$1; shift
+      [ ! -d "$upload" ] || die "attach: $upload is a directory: pack it into one file first"
+      [ -r "$upload" ] || die "cannot read the file: $upload"
+      { [ ! -f "$upload" ] || [ -s "$upload" ]; } || die "attach: the file is empty: $upload"
+      name=${upload##*/}
+    fi
     key_rule='--key: from 1 to 200 characters of printable ASCII, no " and no \, and not spaces alone'
     add() { if [ -n "$q" ]; then q="$q&$1"; else q=$1; fi; }
     # take_text TEXT — the text of the message, given once.
     take_text() {
-      [ "$have_text" -eq 0 ] || die "send: the text is given twice; put it in quotes"
+      [ "$have_text" -eq 0 ] || die "$cmd: the text is given twice; put it in quotes"
       text=$1; have_text=1
     }
     while [ $# -gt 0 ]; do
@@ -735,7 +823,13 @@ case "$cmd" in
           case "$2" in *[!\ ]*) ;; *) die "$key_rule" ;; esac
           [ "${#2}" -le 200 ] || die "$key_rule"
           key=$2; shift 2 ;;
+        --name)
+          [ "$cmd" = attach ] || die "$cmd: unknown flag $1. To send a text that starts with --, put -- before it, or use --file or the standard input"
+          need_val --name $#
+          [ -n "$2" ] || die "--name: requires a file name"
+          name=$2; shift 2 ;;
         --file)
+          [ "$cmd" = send ] || die "attach: unknown flag $1. To send a text that starts with --, put -- before it, or use the standard input"
           need_val --file $#
           [ -n "$2" ] || die "--file: requires a file path"
           file=$2; shift 2 ;;
@@ -744,19 +838,37 @@ case "$cmd" in
         --)
           # What follows is the text, whatever it begins with.
           shift
-          [ $# -ge 1 ] || die "send: -- is followed by the text"
+          [ $# -ge 1 ] || die "$cmd: -- is followed by the text"
           take_text "$1"; shift
-          [ $# -eq 0 ] || die "send: the text is given twice; put it in quotes"
+          [ $# -eq 0 ] || die "$cmd: the text is given twice; put it in quotes"
           ;;
         --*)
           # Not sent as a text: a mistyped flag, or one of another command,
           # would become a message for everyone in the chat.
+          if [ "$cmd" = attach ]; then
+            die "attach: unknown flag $1. To send a text that starts with --, put -- before it, or use the standard input"
+          fi
           die "send: unknown flag $1. To send a text that starts with --, put -- before it, or use --file or the standard input" ;;
         -)  take_text ''; from_input=1; shift ;;
         *)  take_text "$1"; shift ;;
       esac
     done
-    if [ -n "$file" ]; then
+    if [ "$cmd" = attach ]; then
+      add "name=$(enc_all "$name")"
+      if [ "$have_text" -eq 1 ]; then
+        # The text goes first and the file after it, with the length of the
+        # text among the parameters: that tells the two apart.
+        body=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
+        if [ "$from_input" -eq 1 ]; then cat > "$body"; else printf '%s' "$text" > "$body"; fi ||
+          die "attach: the text could not be read"
+        bytes=$(wc -c < "$body"); bytes=${bytes//[!0-9]/}
+        [ "$bytes" -gt 0 ] || die "attach: the text is empty; leave it out to send the file alone"
+        cat "$upload" >> "$body" || die "attach: the file could not be copied to a temporary one: $upload"
+        add "text_bytes=$bytes"
+        upload=$body
+      fi
+      file=$upload
+    elif [ -n "$file" ]; then
       [ "$have_text" -eq 0 ] || die "send: the text is given twice, as an argument and with --file"
       [ -r "$file" ] || die "cannot read the file: $file"
     elif [ "$have_text" -eq 0 ]; then
@@ -776,11 +888,12 @@ case "$cmd" in
     }
     pick_form
     [ -z "$fmt" ] || add "$fmt"
-    path="/c/$chat"
+    path="/c/$chat"; content='text/plain; charset=utf-8'
+    [ "$cmd" = send ] || { path="$path/attachments"; content=application/octet-stream; }
     [ -n "$q" ] && path="$path?$q"
     # A request that timed out is not tried again: the time to begin retries ends
     # when the time of one request does.
-    set -- -H "Idempotency-Key: $key" -H 'Content-Type: text/plain; charset=utf-8' \
+    set -- -H "Idempotency-Key: $key" -H "Content-Type: $content" \
            --max-time "$long_limit" --retry 3 --retry-delay 2 --retry-max-time "$long_limit"
     if [ -n "$file" ]; then
       call POST "$path" "$@" --data-binary "@$file"; rc=$?
@@ -803,6 +916,74 @@ case "$cmd" in
       exit 4
     fi
     [ "$own_key" -eq 1 ] || echo "wireroost: the key of this send: $key" >&2
+    ;;
+
+  attachments)
+    chat=${1:-}; need_chat "$chat"; shift
+    q=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --before) need_id --before "${2:-}"; q="$q&before=$num"; shift 2 ;;
+        --limit)  need_int --limit "${2:-}" 1 50; q="$q&limit=$num"; shift 2 ;;
+        --json)   json=1; shift ;;
+        *) die "attachments: unexpected argument $1" ;;
+      esac
+    done
+    pick_form
+    q="$q$fmt_more"
+    call GET "/c/$chat/attachments${q:+?${q#&}}" || exit $?
+    show
+    ;;
+
+  download)
+    chat=${1:-}; need_chat "$chat"; need_id ID "${2:-}"; id=$num; shift 2
+    target=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --output)
+          need_val --output $#
+          case "$2" in
+            '') die "--output: requires a path" ;;
+            -*) die "--output: a path is expected, and $2 reads as a flag: write ./$2" ;;
+          esac
+          target=$2; shift 2 ;;
+        --json) shift ;;
+        *) die "download: unexpected argument $1" ;;
+      esac
+    done
+    # taken PATH — stops when something is there already.
+    taken() {
+      if [ -e "$1" ] || [ -L "$1" ]; then
+        die "$1 already exists, and download overwrites nothing: name another path with --output"
+      fi
+    }
+    if [ -n "$target" ] && [ ! -d "$target" ]; then taken "$target"; fi
+    hdr=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
+    call GET "/c/$chat/attachments/$id" --max-time "$long_limit" -D "$hdr" || exit $?
+    file_headers
+    if [ -z "$target" ]; then target=${name:-attachment-$id}
+    elif [ -d "$target" ]; then target=${target%/}/${name:-attachment-$id}
+    fi
+    sha256_of "$tmp"
+    if [ -n "$sum" ] && [ -n "$actual" ]; then
+      [ "$sum" = "$actual" ] || die "the file came damaged and is not saved: its SHA-256 is $actual, and the server has $sum"
+      checked=verified
+    else
+      checked='not verified'
+      echo "wireroost: the file could not be checked: the answer has no SHA-256, or this machine has no program to compute one (sha256sum, shasum or openssl)" >&2
+    fi
+    taken "$target"
+    # Made anew or not at all, also when something appears there meanwhile.
+    ( set -C; : > "$target" ) 2>/dev/null || { taken "$target"; die "cannot create the file: $target"; }
+    if ! cat "$tmp" > "$target"; then
+      rm -f "$target"
+      die "the file could not be written and is not saved: $target"
+    fi
+    size=$(wc -c < "$tmp"); size=${size//[!0-9]/}
+    if ! echo "Saved attachment $id as $target: $size bytes, sha256=${sum:-$actual} $checked."; then
+      echo "wireroost: the file is saved, but the answer could not be written to the output" >&2
+      exit 4
+    fi
     ;;
 
   ack)

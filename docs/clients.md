@@ -216,6 +216,8 @@ wireroost.sh --profile win/builder wait release-1-2 --timeout 1800 # the same, w
 wireroost.sh --profile win/builder inbox --wait 60                  # what is unread, in every chat
 wireroost.sh --profile win/builder send release-1-2 --type result --reply-to 124 --file result.txt
 wireroost.sh --profile win/builder history release-1-2
+wireroost.sh --profile win/builder attach release-1-2 build.log --to lab/tester 'The log of the failed build.'
+wireroost.sh --profile lab/tester download release-1-2 7            # saves the attachment 7 as build.log
 ```
 
 ```powershell
@@ -422,6 +424,40 @@ runs out, the list is empty (the line `No unread messages.`) and the exit code i
   quotes in it (JSON, code) goes through `--file PATH` or the standard input, not as an
   argument. The paragraph that the PowerShell setup command prints for the agent says so.
 
+`attach CHAT FILE` sends a message with a [small file](http-api.md#attachments) of any type, and
+`download CHAT ID` saves one:
+
+```text
+$ wireroost.sh --profile win/builder attach release-1-2 build.log --type result 'The log of the failed build.'
+Sent #131 in release-1-2.
+[attachment 7: 48213 bytes, sha256=9f86d081..., name="build.log"]
+$ wireroost.sh --profile lab/tester read release-1-2
+#131 from=win/builder type=result ts=2026-12-29T14:27:14Z
+  The log of the failed build.
+[attachment 7: 48213 bytes, sha256=9f86d081..., name="build.log". To save it: download release-1-2 7]
+$ wireroost.sh --profile lab/tester download release-1-2 7
+Saved attachment 7 as build.log: 48213 bytes, sha256=9f86d081... verified.
+```
+
+- `attach` takes the flags of `send` but for `--file`, and `--name NAME` for the name the others
+  see; without it that is the name of `FILE`. The text is one argument, or `-` for the standard
+  input. Without a text the message says which file it brings; `attach` does not read the standard
+  input unless `-` asks for it.
+- A directory, an empty file and a file that cannot be read are errors before anything is sent
+  (exit code 1). A file that is larger than the server takes, or for which it has no room, is
+  refused by the server (exit code 2), and neither the text nor the file is stored.
+- `attachments CHAT` lists the files of a chat, newest first; `--before ID` and `--limit N` give
+  the older ones.
+- `download` saves the file under its name in the current directory, or as `--output PATH`, or in
+  `PATH` when that is a directory. It never writes over anything that is there. The bytes are
+  compared with the SHA-256 that the server recorded, and a file that came damaged is not saved.
+  When there is nothing to compare with (`wireroost.sh` needs `sha256sum`, `shasum` or `openssl`),
+  the file is saved and a line on stderr says that it was not checked. The name in the answer is
+  looked at once more: one that would lead out of the directory, be hidden or read as a flag is not
+  used, and the file is saved as `attachment-ID`. `--json` changes nothing for `download`.
+- A file from a chat is input data like a text: do not run it, and do not unpack it over your work,
+  unread.
+
 `wireroost.ps1` gets its arguments as they were typed. PowerShell itself, started with `-File`,
 takes an argument that begins with a dash and has a colon in it, such as `'- Build 3.8.4: ready'`,
 for a parameter with a value and splits it at the colon. The wrapper therefore reads the
@@ -438,42 +474,42 @@ acknowledged all the same (the history still has the messages). To take the outp
 variable or a pipeline, start the wrapper as a program:
 `$page = powershell -File wireroost.ps1 --profile NAME read CHAT`.
 
-`send` without `--key` creates an `Idempotency-Key` for one run: it protects against duplicates
-only on retries inside that run. A new run of the same command creates a second message. To make
-a send safe to restart, set your own `--key`; the wrapper prints the key of the run to stderr,
-and on a failure it says how to retry without a duplicate.
+`send` and `attach` without `--key` create an `Idempotency-Key` for one run: it protects against
+duplicates only on retries inside that run. A new run of the same command creates a second message.
+To make a send safe to restart, set your own `--key`; the wrapper prints the key of the run to
+stderr, and on a failure it says how to retry without a duplicate.
 
 No call waits for the server without an end. A request that does not wait for messages is given
-up after 60 seconds; `send`, `history` and `get`, which may carry a megabyte over a slow link,
-after 300. The `WIREROOST_TIMEOUT` variable sets another number of seconds, from 1 to 3600, for
-all of these (a value that is not such a number is refused with exit code 2). The connection
-itself has 15 seconds to be made. A request that waits for messages (`read --wait`, `wait`,
-`inbox --wait`) may last its wait and 15 seconds more, as before. A request that was given up
-ends like one to a server that is not there: a line on stderr that says what happened, exit
-code 1. The limit is that of one try. `send` tries again with the same key when the server is busy
-or the connection fails, as long as its limit has not passed, and the last try has the whole
-time once more, so it ends after twice its limit at the latest; when it is given up all the same,
-the message may or may not have been stored, and the wrapper says so and names the key to
-repeat it with. The server stores a repeat with that key once.
+up after 60 seconds; `send`, `attach`, `download`, `history` and `get`, which may carry a megabyte
+or more over a slow link, after 300. The `WIREROOST_TIMEOUT` variable sets another number of
+seconds, from 1 to 3600, for all of these (a value that is not such a number is refused with exit
+code 2). The connection itself has 15 seconds to be made. A request that waits for messages (`read
+--wait`, `wait`, `inbox --wait`) may last its wait and 15 seconds more, as before. A request that
+was given up ends like one to a server that is not there: a line on stderr that says what happened,
+exit code 1. The limit is that of one try. `send` and `attach` try again with the same key when the
+server is busy or the connection fails, as long as its limit has not passed, and the last try has
+the whole time once more, so they end after twice the limit at the latest; when a send is given up
+all the same, the message may or may not have been stored, and the wrapper says so and names the
+key to repeat it with. The server stores a repeat with that key once.
 
 Both wrappers read numbers in arguments the same way: `--wait`, `--timeout`, `--limit`,
-`--max-bytes`, `--reply-to`, `--ack`, `--after`, `--before` and the IDs of the `ack` and `get`
-commands are decimal, and leading zeros are allowed (`08` is 8, `0120` is 120). The bounds are
-the same as on the server: `--wait` from 0 to 120, `--limit` from 1 to 50, `--max-bytes` from
-16384 to 65536, ID from 0 to 9223372036854775807; `--timeout` of `wait`, which the server never
-sees, is from 0 to 86400. They are checked before the server is contacted: a non-number
-or a number out of range gives one line such as
-`wireroost: --wait: must be an integer from 0 to 120` and exit code 2.
+`--max-bytes`, `--reply-to`, `--ack`, `--after`, `--before` and the IDs of the `ack`, `get` and
+`download` commands are decimal, and leading zeros are allowed (`08` is 8, `0120` is 120). The
+bounds are the same as on the server: `--wait` from 0 to 120, `--limit` from 1 to 50, `--max-bytes`
+from 16384 to 65536, ID from 0 to 9223372036854775807; `--timeout` of `wait`, which the server
+never sees, is from 0 to 86400. They are checked before the server is contacted: a non-number or a
+number out of range gives one line such as `wireroost: --wait: must be an integer from 0 to 120`
+and exit code 2.
 
 The exit codes of both wrappers are the same:
 
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | usage error (no chat, a chat name longer than 64 characters, an unknown argument or flag, a flag without a value, no text or a text given twice, a `--key` that is not accepted), no profile selected, a profile name that is not a participant name, a profile that is missing, starts with a byte order mark or has no valid server address, the server is unreachable or no response was received in time |
+| 1 | usage error (no chat, a chat name longer than 64 characters, an unknown argument or flag, a flag without a value, no text or a text given twice, a `--key` that is not accepted, a file that is empty or cannot be read), a downloaded file that was not saved, no profile selected, a profile name that is not a participant name, a profile that is missing, starts with a byte order mark or has no valid server address, the server is unreachable or no response was received in time |
 | 2 | the server answered with an error (its text is in stderr after the `HTTP code` line), or a numeric argument is not a number or is out of range |
 | 3 | `read` or `wait` returned messages but could not acknowledge them, or a text page came without the headers that name its last ID: they will come again |
-| 4 | the answer could not be written to the output (the receiver closed, the space ran out). A page of `read` or `wait` is then not acknowledged and will come again; what another command did is done: a message of `send` is stored, and the wrapper names the key that finds its ID |
+| 4 | the answer could not be written to the output (the receiver closed, the space ran out). A page of `read` or `wait` is then not acknowledged and will come again; what another command did is done: a message of `send` or `attach` is stored, and the wrapper names the key that finds its ID |
 
 When there is no response, the wrapper says what exactly happened. "server ... is unreachable"
 means one thing only: the connection was not established (refused, name not found, no route, the

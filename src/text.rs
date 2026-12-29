@@ -18,6 +18,7 @@
 //! who is sent there by the last line of a cut message (see `message`) must
 //! not find a text that can pass for lines of the server.
 
+use crate::db::Attachment;
 use crate::error::ApiError;
 use std::fmt::Write as _;
 
@@ -106,6 +107,7 @@ pub struct Message<'a> {
     /// For a message that is shown as its beginning: the size of the whole
     /// text in bytes.
     pub full_size: Option<i64>,
+    pub attachments: &'a [Attachment],
 }
 
 /// One message: a line with its ID and fields, then the text.
@@ -117,7 +119,9 @@ pub struct Message<'a> {
 /// ```
 ///
 /// The names and the type come from the configuration and from a fixed list,
-/// so the first line holds nothing a sender could choose freely.
+/// so the first line holds nothing a sender could choose freely. A file of
+/// the message is a line of the server after the text (see
+/// `push_attachment`).
 pub fn message(m: &Message<'_>) -> String {
     let mut out = String::with_capacity(m.text.len() + 128);
     out.push_str(&heading(m));
@@ -136,6 +140,74 @@ pub fn message(m: &Message<'_>) -> String {
             m.chat,
             m.id
         );
+    }
+    for file in m.attachments {
+        out.push('[');
+        push_attachment(&mut out, file);
+        if file.expired {
+            out.push_str(". It is no longer on the server]\n");
+        } else {
+            let _ = writeln!(out, ". To save it: download {} {}]", m.chat, file.id);
+        }
+    }
+    out
+}
+
+/// A file as one part of a line. The name is the only thing here that its
+/// sender chose. It comes last and in quotes: a name that the server keeps
+/// has neither a quote nor a control character in it
+/// (`attachment::safe_name`), so it can end neither the quotes nor the line.
+fn push_attachment(out: &mut String, file: &Attachment) {
+    let _ = write!(
+        out,
+        "attachment {}: {} bytes, sha256={}, name=\"",
+        file.id, file.size, file.sha256
+    );
+    push_line(out, &file.name);
+    out.push('"');
+}
+
+/// The files of a chat, one line each, the newest first. A last line tells
+/// how to list the older ones when there are any.
+///
+/// ```text
+/// attachment=7 message=#42 from=win/builder ts=2026-12-19T14:27:14Z size=48213 sha256=9f86... name="logs.zip"
+/// ```
+pub fn attachments(chat: &str, list: &[crate::db::ListedAttachment], more: bool) -> String {
+    let mut out = String::new();
+    if list.is_empty() {
+        out.push_str("No attachments.\n");
+    }
+    for a in list {
+        let _ = write!(
+            out,
+            "attachment={} message=#{} from={} ts={} size={} sha256={}",
+            a.file.id, a.message, a.from, a.ts, a.file.size, a.file.sha256
+        );
+        if a.file.expired {
+            out.push_str(" expired=true");
+        }
+        out.push_str(" name=\"");
+        push_line(&mut out, &a.file.name);
+        out.push_str("\"\n");
+    }
+    if let (true, Some(last)) = (more, list.last()) {
+        let _ = writeln!(
+            out,
+            "[There are older attachments: attachments {chat} --before {}]",
+            last.file.id
+        );
+    }
+    out
+}
+
+/// The answer to a message with a file: the line of `sent`, then the file.
+pub fn attached(chat: &str, id: i64, repeat: bool, files: &[Attachment]) -> String {
+    let mut out = sent(chat, id, repeat);
+    for file in files {
+        out.push('[');
+        push_attachment(&mut out, file);
+        out.push_str("]\n");
     }
     out
 }
@@ -175,6 +247,27 @@ pub fn markdown_message(out: &mut String, heading: &str, body: &str) {
     }
     out.push_str(&fence);
     out.push('\n');
+}
+
+/// The files of a message in a Markdown export: a list after the text, with
+/// the name of each, its size and its SHA-256. The bytes are not in the
+/// export. A name that the server keeps has no backtick in it, so it stays
+/// inside its code span.
+pub fn markdown_attachments(out: &mut String, files: &[Attachment]) {
+    if files.is_empty() {
+        return;
+    }
+    out.push_str("\nAttachments:\n\n");
+    for file in files {
+        out.push_str("- `");
+        push_line(out, &file.name);
+        let _ = write!(out, "` ({} bytes, SHA-256 `{}`", file.size, file.sha256);
+        out.push_str(if file.expired {
+            ", no longer on the server)\n"
+        } else {
+            ")\n"
+        });
+    }
 }
 
 /// The answer of `/new` with no messages.
@@ -406,6 +499,7 @@ mod tests {
             ts: "2026-12-19T14:27:14Z",
             text,
             full_size: None,
+            attachments: &[],
         }
     }
 
