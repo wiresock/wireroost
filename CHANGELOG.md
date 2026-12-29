@@ -31,6 +31,8 @@ configuration.
 - On macOS the server stops when the terminal it was started from is closed, as on Linux. It
   took the closing for a request to reload the participants, went on without a terminal and
   kept the port.
+- `wireroost.sh send` with a closed standard input no longer prints a stray `Bad file descriptor`
+  in bash 3.2, the bash of macOS.
 
 ## [0.3.3] - 2026-12-25
 

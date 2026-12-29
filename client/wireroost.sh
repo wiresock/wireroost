@@ -366,8 +366,9 @@ call() {
   # one, curl gets its connection to the server under that number, and a send
   # that reads its text from the standard input waits for itself. Copying it
   # to another number tells whether it is open (<&0 alone never fails), and
-  # the message of the shell about a closed one goes nowhere.
-  if { true 3<&0; } 2>&-; then
+  # the message of the shell about a closed one goes to the null device: with
+  # the error stream closed instead, bash 3.2 of macOS prints it later.
+  if { true 3<&0; } 2>/dev/null; then
     curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" <&0 >"$meta" &
   else
     curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" </dev/null >"$meta" &
