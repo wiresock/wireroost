@@ -122,12 +122,14 @@ a second and a half, to see that the wait is counted by the time the requests to
 participant removed during the wait,
 an unreachable server and a broken connection, each ending the wait after one request; a bad
 `--timeout` and other bad arguments refused before any request; `wireroost.sh` stopped by
-`SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` during the wait, which must end its curl, leave no
-temporary file and not lose the message that comes later. Two scenarios are about files:
-`attach`, `attachments` and `download` (the first of them also with `--json`), and what
+`SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` during the wait, and `wireroost.ps1` by `SIGINT`,
+which must end its curl, exit with 128 plus the number of the signal, leave no temporary file and
+not lose the message that comes later. Two scenarios are about files: `attach`, `attachments` and
+`download` (the first of them also with `--json`), and what
 `download` does with an answer whose SHA-256 does not fit or is not there, on a machine that
-cannot compute one, when another program replaces the file while it is saved, when it is killed
-in the middle of the file, and with names that would lead out of the directory.
+cannot compute one, when another program puts a file there while it is saved, when there are no
+hard links, when it is killed in the middle of the file, and with names that would lead out of
+the directory.
 The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper

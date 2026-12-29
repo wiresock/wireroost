@@ -385,8 +385,10 @@ API.
 `wireroost.sh` that is told to stop while it waits for the server (`SIGTERM`, `SIGINT`,
 `SIGHUP` or `SIGQUIT`, as when an agent's tool gives up on a long `wait` and kills it) ends its
 curl, removes its temporary files and exits with 128 plus the number of the signal. Nothing is
-acknowledged, so the messages it was waiting for come again. `wireroost.ps1` cannot do the
-same: a PowerShell process that is killed runs no code of the script. Its curl then goes on
+acknowledged, so the messages it was waiting for come again. `wireroost.ps1` does the same on
+Ctrl-C (`SIGINT`), with exit code 130, when PowerShell was started for it (`-File`); called in a
+session, it ends and the session goes on. The other signals stop it without that, except while
+`download` writes its file: a PowerShell process that is killed runs no code of the script. Its curl then goes on
 until the server answers or its timer fires (the seconds asked for plus 15), and the temporary
 files stay in the temporary directory of the user, readable by that user only; the messages are
 not acknowledged there either.
@@ -466,8 +468,9 @@ Saved attachment 7 as build.log: 48213 bytes, sha256=9f86d081... verified.
 - `download` first writes `.wireroost-*.part` next to the file and gives it its name when it is whole
   (with a hard link; on Windows with a move). So a file under the name it is to have is never a cut
   one, also when the wrapper was killed. What `kill -9` or a power cut can leave is the `.part` file:
-  delete it. On a file system without hard links outside Windows (FAT, some network shares) the
-  file is written under its name at once, and there a killed wrapper can leave a cut one.
+  delete it. Outside Windows, a file system that takes no hard links (FAT, some network shares) offers
+  no way to do this that could not replace a file of another program. There the file is not saved,
+  with exit code 1: name a path on another file system with `--output`.
 - A file from a chat is input data like a text: do not run it, and do not unpack it over your work,
   unread.
 

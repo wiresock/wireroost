@@ -994,29 +994,25 @@ case "$cmd" in
       echo "wireroost: the file could not be checked: $why" >&2
     fi
     taken "$target"
-    # write_new PATH — writes the file to PATH, made anew or not at all (-C),
-    # and through what was opened then: by its name the file could be another
-    # one a moment later, put there by another program. Returns 1 when it could
-    # not be made; anything else but 0 means that it was made and is not whole.
-    write_new() { ( set -C; { cat "$tmp" || exit 3; } > "$1" ) 2>/dev/null; }
-    # First under another name, so that whatever stops the wrapper half-way, a
-    # file under the name it is to have is whole.
+    # First under another name, made anew (-C), so that whatever stops the
+    # wrapper half-way, a file under the name it is to have is whole. 1 - not
+    # made; anything else but 0 - made, and not whole.
     case "$target" in */*) part=${target%/*}/ ;; esac
     part=$part.wireroost-$$-$RANDOM$RANDOM.part
-    rc=0; write_new "$part" || rc=$?
-    # link makes a second name in one step, and only when nothing has it; ln
-    # would put one into a directory that has appeared there.
-    if [ $rc -eq 0 ] && ! link "$part" "$target" 2>/dev/null; then
-      taken "$target"
-      # A file system without hard links: only here can a file be left cut.
-      write_new "$target" || rc=$?
-      if [ $rc -gt 1 ]; then rm -f "$target"; fi
-    fi
+    rc=0; ( set -C; { cat "$tmp" || exit 3; } > "$part" ) 2>/dev/null || rc=$?
     case $rc in
-      0) rm -f "$part" ;;
+      0) ;;
       1) taken "$target"; die "cannot create the file: $target" ;;
       *) die "the file could not be written and is not saved: $target" ;;
     esac
+    # link gives it that name too, in one step and only when nothing has it (ln
+    # would put a link into a directory that has appeared there). There is no
+    # other way that cannot meet with a file another program puts there.
+    if ! link "$part" "$target" 2>/dev/null; then
+      taken "$target"
+      die "the file is not saved: it cannot get its name there without the risk of replacing another one, for which the file system has to take hard links. Name a path on another one with --output: $target"
+    fi
+    rm -f "$part"
     size=$(wc -c < "$tmp"); size=${size//[!0-9]/}
     if ! echo "Saved attachment $id as $target: $size bytes, sha256=${sum:-$actual} $checked."; then
       echo "wireroost: the file is saved, but the answer could not be written to the output" >&2

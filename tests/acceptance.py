@@ -6660,12 +6660,13 @@ def e_wrapper_attach(srv, w):
     assert rc == 1 and "attach: the text is empty" in err and last()["id"] == before, (rc, out, err)
 
 
-def no_links(srv):
-    """What bash reads first in a wireroost.sh for which no file system takes hard links."""
-    path = os.path.join(srv.dir, "no-links.sh")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("link() { return 1; }\n")
-    return path
+def no_links(srv, w, before):
+    """A PATH with a link program that makes no hard links, as on a file system without them, and runs `before` first."""
+    folder = tempfile.mkdtemp(prefix=f"no-links-{w.tag}-", dir=srv.dir)
+    with open(os.path.join(folder, "link"), "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\n{before}\nexit 1\n")
+    os.chmod(os.path.join(folder, "link"), 0o755)
+    return folder + os.pathsep + os.environ["PATH"]
 
 
 def download_without_tools(srv, download, good):
@@ -6697,15 +6698,19 @@ class FileServer(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def download_killed(w, here, env, body):
+def download_killed(srv, w, here, env, body):
     """The wrapper is killed while it writes the file: what then has the name of the file is whole or not there, and
-    the next download works. SIGTERM, which a program can catch, leaves nothing at all in the case of wireroost.sh."""
+    the next download works. SIGTERM, which a program can catch, leaves nothing at all."""
+    temporary = os.path.join(srv.dir, f"killed-{w.tag}")
+    os.makedirs(temporary)
+    env = dict(env, TMPDIR=temporary)
     FileServer.body = body
     FileServer.headers_out = [("Content-Disposition", "attachment; filename=\"x\"; filename*=UTF-8''a.bin"), ("X-WireRoost-Sha256", sha256(body))]
     sizes = lambda: {n: os.path.getsize(os.path.join(here, n)) for n in os.listdir(here)}
     hidden = lambda name: name.startswith(".wireroost-") and name.endswith(".part")
-    for how in (signal.SIGKILL, signal.SIGTERM) if w.tag == "sh" else (signal.SIGKILL,):
+    for how in (signal.SIGKILL, signal.SIGTERM):
         for _ in range(60):
+            before = set(os.listdir(temporary))
             p = subprocess.Popen(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             while p.poll() is None and not os.listdir(here):
@@ -6714,12 +6719,15 @@ def download_killed(w, here, env, body):
                 os.killpg(p.pid, how)
             except ProcessLookupError:
                 pass
-            p.wait(timeout=60)
+            code = p.wait(timeout=60)
             time.sleep(0.05)                                    # whatever of the group was still writing is gone
             left = sizes()
             assert set(n for n in left if not hidden(n)) <= {"a.bin"} and left.get("a.bin", len(body)) == len(body), (how, left)
             assert how == signal.SIGKILL or set(left) <= {"a.bin"}, (how, left)
             caught = "a.bin" not in left and (left or how == signal.SIGTERM)
+            if caught and how == signal.SIGTERM:                # PowerShell has other files there, which are its own
+                kept = [n for n in set(os.listdir(temporary)) - before if n.startswith("wireroost") or n.endswith(".tmp")]
+                assert (code, kept) == (128 + how, []), (code, kept)
             if caught:
                 p = subprocess.run(w.cmd + ["download", "chat", "7"], cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, env=env, timeout=60)
@@ -6781,25 +6789,21 @@ def e_wrapper_download_checks(srv, w):
             rc, out, err, names = download("a.bin", good, BASH_ENV=late)
             assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
             assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
-            # On a file system without hard links the file is written under its name at once. Then another program can
-            # take it away the moment it is made and put its own there: that one stays as it is, too.
-            assert download("a.bin", good, BASH_ENV=no_links(srv)) == (0, f"Saved attachment 7 as a.bin: 8 bytes, sha256={good} verified.\n", "", ["a.bin"])
-            swap = os.path.join(srv.dir, "swap.sh")
-            with open(swap, "w", encoding="utf-8") as f:
-                f.write("link() { return 1; }\nset -T\nswap() {\n  case $1 in 'cat \"$tmp\"'*) ;; *) return ;; esac\n"
-                        "  [ -e a.bin ] || return\n  rm a.bin; echo theirs > a.bin.new; mv a.bin.new a.bin; echo done >> \"$SWAPPED\"\n}\n"
-                        "trap 'swap \"$BASH_COMMAND\"' DEBUG\n")
-            swapped = os.path.join(srv.dir, "swapped")
-            rc, out, err, names = download("a.bin", good, BASH_ENV=swap, SWAPPED=swapped)
-            assert open(swapped).read() == "done\n" and names == ["a.bin"], (rc, out, err, names)
-            assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
+        # On a file system without hard links there is no way to give the file its name that could not meet with a file
+        # another program puts there meanwhile. So nothing is saved, and such a file stays as it is.
+        assert download("a.bin", good, PATH=no_links(srv, w, "")) == (
+            1, "", "wireroost: the file is not saved: it cannot get its name there without the risk of replacing another one, for "
+            "which the file system has to take hard links. Name a path on another one with --output: a.bin\n", [])
+        rc, out, err, names = download("a.bin", good, PATH=no_links(srv, w, "echo theirs > a.bin"))
+        assert (rc, out, names) == (1, "", ["a.bin"]) and err.startswith("wireroost: a.bin already exists"), (rc, out, err, names)
+        assert saved["a.bin"] == b"theirs\n", saved["a.bin"]
         for name in ("..%2Fup", ".bashrc", "-rf", "%2Fetc%2Fpasswd", "a%0Ab", "a%00b", "a%2", "a b", "", "%2E%2E"):
             rc, out, err, names = download(name, good)
             assert (rc, err, names) == (0, "", ["attachment-7"]), (name, rc, out, err, names)
             assert out == f"Saved attachment 7 as attachment-7: 8 bytes, sha256={good} verified.\n", out
         assert os.listdir(srv.dir).count("up") == 0
         if not w.as_json:
-            download_killed(w, here, env, secrets.token_bytes(1 << 20) * 32)
+            download_killed(srv, w, here, env, secrets.token_bytes(1 << 20) * 32)
     finally:
         fake.shutdown()
         fake.server_close()
@@ -7372,43 +7376,43 @@ def e_wrapper_wait(srv, w):
 
     # The wrapper is told to stop while it waits (an agent's tool that gives up on a long wait kills it). A
     # curl left behind would wait on, get the message and write it into a new file under the name of the
-    # removed temporary one. wireroost.sh ends its curl first; a PowerShell process that is killed runs no
-    # code of the script, so there is nothing wireroost.ps1 could do the same way.
-    if w.kind == "sh":
-        temporary = os.path.join(srv.dir, f"tmp-{w.tag}")
-        os.makedirs(temporary)
-        env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{srv.port}", WIREROOST_CURL_CONFIG=w.profiles[me],
-                   TMPDIR=temporary, **log.env)
+    # removed temporary one. wireroost.sh ends its curl first, and so does wireroost.ps1 on Ctrl-C; a PowerShell
+    # process that is killed runs no code of the script, so there is nothing it could do about the other signals.
+    temporary = os.path.join(srv.dir, f"tmp-{w.tag}")
+    os.makedirs(temporary)
+    env = dict(os.environ, WIREROOST_URL=f"http://127.0.0.1:{srv.port}", WIREROOST_CURL_CONFIG=w.profiles[me],
+               TMPDIR=temporary, **log.env)
 
-        def as_from_a_terminal():
-            # A test run in the background of a shell inherits these two as ignored, and bash cannot catch
-            # a signal that was ignored when it started.
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    def as_from_a_terminal():
+        # A test run in the background of a shell inherits these two as ignored, and bash cannot catch
+        # a signal that was ignored when it started.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-            room = f"w10-stop-{w.tag}-{sig.name.lower()}"
-            started = len(log.pids())
-            p = subprocess.Popen(w.cmd + ["wait", room, "--timeout", "300"] + (["--json"] if w.as_json else []),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                                 preexec_fn=as_from_a_terminal)
-            try:
-                wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
-                time.sleep(0.5)
-                curl = log.pids()[started]
-                assert p.poll() is None and process_running(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
-                p.send_signal(sig)
-                out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
-            finally:
-                if p.poll() is None:
-                    p.kill()
-            assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
-            wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
-            assert os.listdir(temporary) == [], (sig, os.listdir(temporary))
-            later = sender.send(room, "after the wrapper was stopped")
+    ours = lambda: [n for n in os.listdir(temporary) if n.startswith("wireroost") or n.endswith(".tmp")]    # PowerShell has its own there
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT) if w.kind == "sh" else (signal.SIGINT,):
+        room = f"w10-stop-{w.tag}-{sig.name.lower()}"
+        started = len(log.pids())
+        p = subprocess.Popen(w.cmd + ["wait", room, "--timeout", "300"] + (["--json"] if w.as_json else []),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             preexec_fn=as_from_a_terminal)
+        try:
+            wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
             time.sleep(0.5)
-            assert os.listdir(temporary) == [], (sig, os.listdir(temporary))   # nobody was left to write it down
-            assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
+            curl = log.pids()[started]
+            assert p.poll() is None and process_running(curl) and len(ours()) >= 2, ours()
+            p.send_signal(sig)
+            out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
+        finally:
+            if p.poll() is None:
+                p.kill()
+        assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
+        wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
+        assert ours() == [], (sig, ours())
+        later = sender.send(room, "after the wrapper was stopped")
+        time.sleep(0.5)
+        assert ours() == [], (sig, ours())   # nobody was left to write it down
+        assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
 
 
 def usage_text(kind):

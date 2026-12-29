@@ -178,10 +178,23 @@ or wait is then not acknowledged and will come again.
 '@
 }
 
+# Every end of the script goes through here, so that the end of the file can
+# tell a script that has ended from one that was stopped with Ctrl-C.
+$script:ended = $false
+function Exit-With([int]$code) {
+    $script:ended = $true
+    exit $code
+}
+
 function Fail([string]$message) {
     [Console]::Error.WriteLine("wireroost: $message")
-    exit 1
+    Exit-With 1
 }
+
+# Everything below is in this block, up to the end of the file, where Ctrl-C is
+# looked after. It is not indented for it.
+$tmpOut = $null; $tmpIn = $null; $tmpHdr = $null
+try {
 
 # The arguments of this call. Every documented call is "powershell -File
 # wireroost.ps1 ...", and with -File PowerShell takes an argument that starts
@@ -310,12 +323,12 @@ while ($first -lt $all.Count) {
     }
 }
 
-if ($first -ge $all.Count) { Show-Usage; exit 1 }
+if ($first -ge $all.Count) { Show-Usage; Exit-With 1 }
 $cmd = $all[$first]
 $rest = @()
 if ($all.Count -gt $first + 1) { $rest = @($all[($first + 1)..($all.Count - 1)]) }
 # Commands are matched by case, as wireroost.sh matches them.
-if ($cmd -cin @('-h', '--help', 'usage')) { Show-Usage; exit 0 }
+if ($cmd -cin @('-h', '--help', 'usage')) { Show-Usage; Exit-With 0 }
 # --json right after the command, for every command.
 while ($rest.Count -gt 0 -and $rest[0] -ceq '--json') {
     $script:json = $true
@@ -324,11 +337,11 @@ while ($rest.Count -gt 0 -and $rest[0] -ceq '--json') {
 # -h or --help in the first place after a command prints the usage text, as it
 # does in the place of the command. Without this "wait --help" would wait for
 # messages in a chat named --help.
-if ($rest.Count -gt 0 -and $rest[0] -cin @('-h', '--help')) { Show-Usage; exit 0 }
+if ($rest.Count -gt 0 -and $rest[0] -cin @('-h', '--help')) { Show-Usage; Exit-With 0 }
 # The same right after the chat name: "send CHAT --help" is a call for this
 # text and must not send the message --help.
 if ($cmd -cin @('read', 'wait', 'send', 'attach', 'attachments', 'download', 'ack', 'history', 'get') -and $rest.Count -gt 1 -and $rest[1] -cin @('-h', '--help')) {
-    Show-Usage; exit 0
+    Show-Usage; Exit-With 0
 }
 # These commands have neither flags with values nor free text: --json is the
 # flag in any place among their arguments, and so is --raw of get.
@@ -676,6 +689,24 @@ function Write-New([string]$path) {
     return 2
 }
 
+# Has the process remove these files and end, with 128 plus the number of the
+# signal, when it is told to end (outside Windows, where there are no signals).
+# PowerShell runs nothing of a script then, and a script block cannot run on
+# the thread that gets the signal, so what is to be done is put together as an
+# expression of .NET. Returns what has to be disposed of to end this.
+function Watch-Signals([string[]]$files) {
+    if (-not ('System.Runtime.InteropServices.PosixSignalRegistration' -as [type]) -or [System.IO.Path]::DirectorySeparatorChar -ne '/') { return }
+    $make = [System.Linq.Expressions.Expression]
+    $delete = [System.IO.File].GetMethod('Delete', [type[]]@([string]))
+    foreach ($signal in @(@('SIGHUP', 1), @('SIGQUIT', 3), @('SIGTERM', 15))) {
+        $steps = @($files | ForEach-Object { $make::Call($delete, $make::Constant($_)) })
+        $steps += $make::Call([Environment].GetMethod('Exit'), $make::Constant([int](128 + $signal[1])))
+        $context = [System.Linq.Expressions.ParameterExpression[]]@($make::Parameter([System.Runtime.InteropServices.PosixSignalContext]))
+        $handler = $make::Lambda([Action[System.Runtime.InteropServices.PosixSignalContext]], $make::Block([System.Linq.Expressions.Expression[]]$steps), $context).Compile()
+        [System.Runtime.InteropServices.PosixSignalRegistration]::Create($signal[0], $handler)
+    }
+}
+
 # Gives a file its name when nothing has that name; $false when it could not.
 # On Windows that is one step of the system. Elsewhere .NET looks first and
 # renames then, which would replace a file that appears in between; link makes
@@ -689,7 +720,7 @@ function Move-New([string]$from, [string]$to) {
 
 function Stop-With([int]$code) {
     Remove-Temp
-    exit $code
+    Exit-With $code
 }
 
 # A name that starts with - is not taken for a chat name, though the server
@@ -737,7 +768,7 @@ function Get-Int([string]$name, [string]$value, [string]$min, [string]$max) {
     }
     Remove-Temp
     [Console]::Error.WriteLine("wireroost: ${name}: must be an integer from $min to $max")
-    exit 2
+    Exit-With 2
 }
 
 function Get-Id([string]$name, [string]$value) { return Get-Int $name $value '0' $maxId }
@@ -1030,7 +1061,7 @@ switch -CaseSensitive ($cmd) {
             } elseif ($a -ceq '--json') {
                 $script:json = $true; $i += 1
             } elseif ($a -cin @('-h', '--help')) {
-                Remove-Temp; Show-Usage; exit 0
+                Remove-Temp; Show-Usage; Exit-With 0
             } elseif ($a -ceq '--') {
                 # What follows is the text, whatever it begins with.
                 if ($i + 1 -ge $rest.Count) { Remove-Temp; Fail "${cmd}: -- is followed by the text" }
@@ -1186,20 +1217,20 @@ switch -CaseSensitive ($cmd) {
         # a file under the name it is to have is whole.
         $slash = [string][System.IO.Path]::DirectorySeparatorChar
         $part = ([string][System.IO.Path]::GetDirectoryName($full)).TrimEnd($slash) + $slash + '.wireroost-' + [guid]::NewGuid().ToString('N') + '.part'
-        $rc = 1
+        $rc = 1; $signals = @()
         try {
+            $signals = @(Watch-Signals @($part, $tmpOut, $tmpIn, $tmpHdr))
             $rc = Write-New $part
-            if ($rc -eq 0 -and -not (Move-New $part $full)) {
-                $rc = 1
-                # A file system without hard links: only here can a file be
-                # left cut. On Windows the move needs none.
-                if ($slash -eq '/' -and -not (Test-Taken $target)) { $rc = Write-New $full }
-            }
-        } finally { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            if ($rc -eq 0 -and -not (Move-New $part $full)) { $rc = 3 }
+        } finally {
+            Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            foreach ($one in $signals) { $one.Dispose() }
+        }
         if ($rc -ne 0) {
             Remove-Temp
             if ($rc -eq 2) { Fail "the file could not be written and is not saved: $target" }
             if (Test-Taken $target) { Fail "$target $isTaken" }
+            if ($rc -eq 3 -and $slash -eq '/') { Fail "the file is not saved: it cannot get its name there without the risk of replacing another one, for which the file system has to take hard links. Name a path on another one with --output: $target" }
             Fail "cannot create the file: $target"
         }
         [System.IO.File]::WriteAllText($tmpOut, "Saved attachment $id as ${target}: $size bytes, sha256=$actual $checked.`n", $utf8)
@@ -1270,8 +1301,24 @@ switch -CaseSensitive ($cmd) {
     default {
         Remove-Temp
         Show-Usage
-        exit 1
+        Exit-With 1
     }
 }
 Remove-Temp
-exit 0
+Exit-With 0
+} catch {
+    # An error that nobody expected: PowerShell shows it and exits with code 1.
+    $script:ended = $true
+    throw
+} finally {
+    # Ctrl-C: PowerShell stops the script, runs only this block and would exit
+    # with code 0, as if all had gone well. The code is that of wireroost.sh.
+    # In a session that has called the script, only the script ends.
+    if (-not $script:ended) {
+        foreach ($file in @($tmpOut, $tmpIn, $tmpHdr)) {
+            if ($file) { try { [System.IO.File]::Delete($file) } catch { } }
+        }
+        $given = @([Environment]::GetCommandLineArgs())
+        if (-not $MyInvocation.Line -and $Host.Name -ceq 'ConsoleHost' -and -not ($given -match '\A[-/]noe')) { [Environment]::Exit(130) }
+    }
+}
