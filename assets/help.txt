@@ -104,7 +104,7 @@ json nor text is 400.
     GET {base}/c/{chat}/attachments/{id}
     A message with a file has attachments: id, name, size, sha256 and url. Compare the SHA-256
     after a download (the header X-WireRoost-Sha256 has it too). 410: the file was removed for
-    its age.
+    its age. 503: you have eight downloads under way, which is the most.
 
   Get new messages from other participants (wait up to 60 seconds) [text]:
     GET {base}/c/{chat}/new?wait=60&limit=50

@@ -1837,10 +1837,11 @@ def e_attachment_limits(srv):
 
 
 @scenario("Attachments and clients that do not behave: uploads of one participant that hang leave turns to the others, "
-          "and uploads that are broken off free theirs; a chat deleted during a download of its file cuts the download "
+          "and uploads that are broken off free theirs; downloads that nobody reads are eight of one participant at "
+          "most, and the others go on; a chat deleted during a download of its file cuts the download "
           "off, and the log has no error about it")
 def e_attachment_interrupted(srv):
-    with OwnServer(srv, "attachment-interrupted", attachment_max_mb=32) as own:
+    with OwnServer(srv, "attachment-interrupted", attachment_max_mb=32, read_timeout_secs=2) as own:
         alice, builder, lab = own.client("alice"), own.client("win/builder"), own.client("lab/tester")
         hung = []
         try:
@@ -1863,14 +1864,34 @@ def e_attachment_interrupted(srv):
 
         # Far more than the buffers between the server and a client that reads slowly take.
         size = 24 * 1024 * 1024
-        status, sent = attach(lab, "ai-cut", "large.bin", secrets.token_bytes(size))
+        data = secrets.token_bytes(1024) * (size // 1024)
+        status, sent = attach(lab, "ai-cut", "large.bin", data)
         assert status == 201, (status, sent)
-        s = socket.socket()
-        try:
+        url = sent["attachment"]["url"]
+
+        def begin():
+            s = socket.socket()
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             s.settimeout(60)
             s.connect(("127.0.0.1", own.port))
-            s.sendall(f"GET {sent['attachment']['url']} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {lab.token}\r\n\r\n".encode())
+            s.sendall(f"GET {url} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {lab.token}\r\n\r\n".encode())
+            assert s.recv(12) == b"HTTP/1.1 200"
+            return s
+
+        # Eight downloads that nobody reads are all that one participant has. A ninth waits for one to end and is told
+        # why it did not begin; the others download, and so does this one once there is room.
+        stalled = [begin() for _ in range(8)]
+        try:
+            status, said = lab.json("GET", url)
+            assert status == 503 and "'lab/tester' is downloading 8 files already" in said["error"], (status, said)
+            assert builder.request("GET", url) == (200, data)
+        finally:
+            for s in stalled:
+                s.close()
+        assert lab.request("GET", url) == (200, data)
+
+        s = begin()
+        try:
             got = len(s.recv(1024))
             assert alice.json("DELETE", "/c/ai-cut") == (200, {"deleted": 1})
             try:

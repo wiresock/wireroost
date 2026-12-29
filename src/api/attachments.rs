@@ -23,14 +23,26 @@ pub(super) const UPLOADS: usize = 4;
 /// over; with this they leave turns to everybody else.
 const UPLOADS_OF_ONE: usize = 2;
 
-/// The turns to send a file: those of the server and those of each participant.
-pub(super) struct Uploads {
+/// How many downloads the server has under way at a time, and how many of
+/// them are of one participant (a browser opens six connections). Each has a
+/// part of its file in memory (`db::ATTACHMENT_PART`) and what the system
+/// keeps for its connection, for as long as the client takes; one that takes
+/// nothing is disconnected only after minutes (`stall.rs`).
+const DOWNLOADS: usize = 32;
+const DOWNLOADS_OF_ONE: usize = 8;
+
+/// The turns to send or to take a file: those of the server and those of each
+/// participant.
+pub(super) struct Turns {
+    /// What they are for, as the errors say it.
+    uploads: bool,
     all: Arc<Semaphore>,
-    /// By name; only of participants who are sending or waiting to.
+    of_one: usize,
+    /// By name; only of participants who have a turn or wait for one.
     of: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
-/// A turn to send a file. It stands for the memory the file takes, so it goes
+/// A turn to send or to take a file. It stands for the memory the file takes, so it goes
 /// wherever the bytes go, to the thread that hashes them and through the queue
 /// of the database, and ends with them. The request may be gone long before:
 /// a client that hangs up drops the handler, not the work it has handed on.
@@ -39,10 +51,20 @@ struct Turn {
     _all: OwnedSemaphorePermit,
 }
 
-impl Uploads {
-    pub(super) fn new() -> Uploads {
-        Uploads {
-            all: Arc::new(Semaphore::new(UPLOADS)),
+impl Turns {
+    pub(super) fn uploads() -> Turns {
+        Turns::new(true, UPLOADS, UPLOADS_OF_ONE)
+    }
+
+    pub(super) fn downloads() -> Turns {
+        Turns::new(false, DOWNLOADS, DOWNLOADS_OF_ONE)
+    }
+
+    fn new(uploads: bool, all: usize, of_one: usize) -> Turns {
+        Turns {
+            uploads,
+            all: Arc::new(Semaphore::new(all)),
+            of_one,
             of: Mutex::new(HashMap::new()),
         }
     }
@@ -61,7 +83,7 @@ impl Uploads {
             // A turn and a wait for one hold the semaphore too.
             of.retain(|_, turns| Arc::strong_count(turns) > 1);
             of.entry(name.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(UPLOADS_OF_ONE)))
+                .or_insert_with(|| Arc::new(Semaphore::new(self.of_one)))
                 .clone()
         };
         // First the participant's own: whoever waits for that one must not
@@ -69,15 +91,23 @@ impl Uploads {
         let own = tokio::time::timeout_at(until, own.acquire_owned()).await;
         let Ok(Ok(_own)) = own else {
             return Err(ApiError::unavailable(format!(
-                "participant '{name}' is sending {UPLOADS_OF_ONE} files already, which is the \
-                 most at a time: try again when one of them has ended"
+                "participant '{name}' is {} {} files already, which is the most at a time: try \
+                 again when one of them has ended",
+                if self.uploads {
+                    "sending"
+                } else {
+                    "downloading"
+                },
+                self.of_one
             )));
         };
         let all = tokio::time::timeout_at(until, self.all.clone().acquire_owned()).await;
         let Ok(Ok(_all)) = all else {
-            return Err(ApiError::unavailable(
-                "the server is taking other files, try again later",
-            ));
+            return Err(ApiError::unavailable(if self.uploads {
+                "the server is taking other files, try again later"
+            } else {
+                "the server is sending other files, try again later"
+            }));
         };
         Ok(Turn { _own, _all })
     }
@@ -430,6 +460,7 @@ type NextPart = dyn Future<Output = std::io::Result<Vec<u8>>> + Send;
 /// taken the one before, so a slow client costs the memory of one part.
 struct FileBody {
     db: Db,
+    turn: Arc<Turn>,
     id: i64,
     /// A part that was read and not sent yet.
     part: Option<Vec<u8>>,
@@ -437,6 +468,19 @@ struct FileBody {
     sent: u64,
     left: u64,
     reading: Option<Pin<Box<NextPart>>>,
+}
+
+/// A part of a file on its way to the client. The last one can wait for the
+/// client long after the body has ended, so the turn goes with the bytes.
+struct SentPart {
+    data: Vec<u8>,
+    _turn: Arc<Turn>,
+}
+
+impl AsRef<[u8]> for SentPart {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 impl hyper::body::Body for FileBody {
@@ -463,7 +507,12 @@ impl hyper::body::Body for FileBody {
                 }
                 this.sent += n;
                 this.left -= n;
-                return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(part)))));
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_owner(
+                    SentPart {
+                        data: part,
+                        _turn: this.turn.clone(),
+                    },
+                )))));
             }
             let (db, id, sent) = (&this.db, this.id, this.sent);
             let reading = this.reading.get_or_insert_with(|| {
@@ -529,6 +578,10 @@ pub(super) async fn download(
     let chat = chat_name(chat)?;
     require_chat_access(&me, &chat)?;
     let id = message_id("id", &id)?;
+    let turn = app.downloads.turn(&me.name, app.body_timeout).await?;
+    // It may have taken a while, see `upload`.
+    let me = app.current(&me).ok_or_else(unknown_token)?;
+    require_chat_access(&me, &chat)?;
     let (file, part) = app
         .db
         .call(move |conn| db::attachment(conn, &chat, id))
@@ -536,6 +589,7 @@ pub(super) async fn download(
     let size = file.size.max(0) as u64;
     let mut resp = Body::new(FileBody {
         db: app.db.clone(),
+        turn: Arc::new(turn),
         id,
         part: Some(part),
         sent: 0,

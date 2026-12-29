@@ -635,6 +635,50 @@ async fn an_upload_keeps_its_turn_while_its_bytes_wait_for_the_database() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A participant has eight downloads under way at most, and a download is
+/// under way until its last bytes have been taken: the memory for them does
+/// not grow with the number of clients that stopped reading.
+#[tokio::test]
+async fn downloads_that_nobody_reads_are_limited() {
+    let settings = "read_timeout_secs = 1";
+    let (svc, app, dir) = service_with_settings("files-stalled", settings, Duration::ZERO);
+    let data = pattern(300_000);
+    let (_, answer) = upload(&svc, "/c/lab/attachments?name=a", LAB, data.clone()).await;
+    let url = answer["attachment"]["url"].as_str().unwrap();
+    assert_eq!(app.downloads.free(), 32);
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        stalled.push(svc.call(request("GET", url, LAB, "")).await.unwrap());
+    }
+    assert_eq!(app.downloads.free(), 24);
+    let (status, text) = error_text(&svc, request("GET", url, LAB, "")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        text,
+        "participant 'lab/tester' is downloading 8 files already, which is the most at a time: \
+         try again when one of them has ended"
+    );
+    let (status, _, got) = get_bytes(&svc, url, BUILDER).await;
+    assert!(status == StatusCode::OK && got == data);
+
+    // The body has ended, and its bytes wait for the client.
+    let frames = frames_of(stalled.pop().unwrap().into_body()).await;
+    assert!(frames.concat() == data);
+    assert_eq!(app.downloads.free(), 24);
+    // One that waits for a turn begins when they are gone.
+    let next = {
+        let (svc, req) = (svc.clone(), request("GET", url, LAB, ""));
+        tokio::spawn(async move { svc.call(req).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!next.is_finished());
+    drop(frames);
+    assert_eq!(soon(next).await.status(), StatusCode::OK);
+    drop(stalled);
+    until("the turns are free again", || app.downloads.free() == 32).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Uploads of one participant that never end leave turns to the others.
 #[tokio::test]
 async fn hung_uploads_of_one_participant_do_not_stop_the_others() {

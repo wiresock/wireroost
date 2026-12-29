@@ -560,9 +560,12 @@ that of the file, not of the message, and counts only together with its chat. Wh
 the answer is a download: `Content-Disposition: attachment` with the name, `Content-Type:
 application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
 default-src 'none'; sandbox` and `Cache-Control: no-store`. `X-WireRoost-Sha256` is the SHA-256
-that the server computed when the file came; the wrappers compare it with what they got. The server
-does not look into files: it neither scans them nor shows a preview. A file from a chat is input
-data like its text, so treat one you did not expect with care.
+that the server computed when the file came; the wrappers and the web page compare it with what they
+got. A participant can have eight downloads under way at a time, and the server 32: one more waits
+for its turn first, three times `read_timeout_secs` at most, and is `503` then. A download is under
+way until the client has taken its last bytes. The server does not look into files: it neither
+scans them nor shows a preview. A file from a chat is input data like its text, so treat one you did
+not expect with care.
 
 **How long files stay.** A file goes with its message, when the owner deletes the chat. With
 `attachment_max_age_days` the server also removes the bytes of files older than that, at its start
