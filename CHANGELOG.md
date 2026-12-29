@@ -37,6 +37,17 @@ configuration.
 - References to the earlier design draft now say "the original design".
 - The README starts with a short overview and a quick start.
 
+### Fixed
+
+- On macOS the server stops when the terminal it was started from is closed, as on Linux. It
+  took the closing for a request to reload the participants, went on without a terminal and
+  kept the port. A server started with `nohup` goes on there, as it is meant to.
+- `wireroost.sh send` with a closed standard input no longer prints a stray `Bad file descriptor`
+  in bash 3.2, the bash of macOS.
+- Both client wrappers refuse a profile with a zero byte before they send anything. In bash 3.2
+  `wireroost.sh` took the server address only up to that byte, so the token could go to another
+  server; elsewhere the byte was dropped.
+
 ## [0.3.3] - 2026-12-25
 
 ### Fixed

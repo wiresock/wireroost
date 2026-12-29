@@ -309,7 +309,19 @@ scan_profile() {
     esac
   done < "$cfg"
 }
+# has_zero_byte — whether there is a zero byte in the profile. With an empty
+# delimiter read stops at one and succeeds; without one it fails at the end of
+# the file. A text file has none, and what becomes of it differs: bash 3.2
+# ends the line there, so the token would go to the address up to that byte,
+# later versions drop the byte, and curl has a way of its own.
+has_zero_byte() {
+  local LC_ALL=C before
+  IFS= read -r -d '' before < "$cfg"
+}
 if [ "$regular" -eq 1 ]; then
+  if has_zero_byte; then
+    die "the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero bytes: $cfg"
+  fi
   scan_profile
   if [ "$marked_start" -eq 1 ]; then
     die "the profile starts with a UTF-8 byte order mark, which curl does not accept: save the file as UTF-8 without a byte order mark: $cfg"
@@ -391,8 +403,9 @@ call() {
   # one, curl gets its connection to the server under that number, and a send
   # that reads its text from the standard input waits for itself. Copying it
   # to another number tells whether it is open (<&0 alone never fails), and
-  # the message of the shell about a closed one goes nowhere.
-  if { true 3<&0; } 2>&-; then
+  # the message of the shell about a closed one goes to the null device: with
+  # the error stream closed instead, bash 3.2 of macOS prints it later.
+  if { true 3<&0; } 2>/dev/null; then
     curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" <&0 >"$meta" &
   else
     curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" </dev/null >"$meta" &

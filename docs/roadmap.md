@@ -476,9 +476,8 @@ Known, non-blocking follow-ups. They are recorded here and are not fixed by this
 - The README gives `~/.local/share/wireroost` (before the rename, `~/.local/share/agentsync`) as the profile directory of the PowerShell
   wrapper on Linux and macOS. The wrapper asks .NET for its `LocalApplicationData` folder,
   which is `~/Library/Application Support` on macOS with PowerShell 7.4 or later (.NET 8),
-  and `$XDG_DATA_HOME` on Linux when that variable is set. The behaviour is right; the README
-  sentence is to be corrected by a small, separate documentation fix. The
-  migration does not rely on the README's path.
+  and `$XDG_DATA_HOME` on Linux when that variable is set. The behaviour is right; the
+  sentence, now in `docs/clients.md`, has been corrected. The migration does not rely on that path.
 
 **Deferred cosmetic issues (P3):**
 

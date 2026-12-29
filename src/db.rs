@@ -5121,6 +5121,8 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            // The server names real paths, and on macOS the temporary directory is behind a link.
+            let dir = dir.canonicalize().unwrap();
             let mut conn = Connection::open(dir.join("test.db")).unwrap();
             init(&mut conn, sync).unwrap();
             let storage = Arc::new(Storage {
@@ -10190,10 +10192,11 @@ mod tests {
         let named = |rest: &str| format!("{BACKUP_DIR_PREFIX}{rest}");
         // A genuine leftover of a crash.
         let leftover = abandoned(&db.dir, &named(HEX16));
-        // The marker and the copy, but a name `PrivateDir` never makes.
+        // The marker and the copy, but a name `PrivateDir` never makes. No two names
+        // differ only in case: on macOS they would be one directory.
         for rest in [
             "manual",
-            "0123456789ABCDEF",
+            "ABCDEF0123456789",
             "0123456789abcde",
             "0123456789abcdef0",
         ] {

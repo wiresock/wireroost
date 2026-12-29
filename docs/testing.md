@@ -16,7 +16,7 @@ python3 tests/acceptance.py target/release/wireroost --no-skip   # the same; a s
 ```
 
 `tests/acceptance.py` starts the server on a free port with a temporary configuration and goes
-through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 94
+through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 95
 more checks: a new participant and the `skipped` field (requests addressed to a newcomer long
 before the tail come first, page by page, with the inbox in agreement; `start_at=end` passes
 over them; a participant who waited in an empty chat keeps that position across a server
@@ -69,7 +69,7 @@ connection, the
 `add`, `remove` and `list` commands, a participant added and a participant removed while the
 server runs, a configuration that cannot be used during a reload, a configuration written in
 place piece by piece, a server started in a terminal that is then closed, a server left in
-the background that outlives its terminal, a server whose log is piped to `tee`, the wrappers
+the background that outlives its terminal, a server under `nohup`, a server whose log is piped to `tee`, the wrappers
 served byte for byte, the server address in the setup commands (`--url`, `public_url`, `listen`,
 the placeholder, a `public_url` that is not an address under a running server), the server
 address in `GET /help` (`public_url` set, changed and broken under a running server and at
@@ -99,7 +99,7 @@ the acknowledgement after a full write, `--keep`, a closed output and the first-
 checked in both forms. The sixth is about profiles: two
 profiles on one machine, `--profile` and `WIREROOST_PROFILE`, the older variables, a missing
 profile, names that are not participant names, a profile without an address or with a bad one,
-a byte order mark at the start of the profile or of a later line, a relative path and a path
+a byte order mark at the start of the profile or of a later line, a zero byte in it (refused before any request), a relative path and a path
 to a named pipe in `WIREROOST_CURL_CONFIG`, the same messages and the same `--help` text from both wrappers. The seventh
 is about `help`: the wrapper prints the help text of the server with the address from the
 profile, and the commands that text lists are run as they are written (for `wireroost.sh` the

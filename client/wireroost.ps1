@@ -385,13 +385,20 @@ $urlMark = '# wireroost-url: '
 $found = @()
 if ($regular) {
     # Bytes and not ReadAllText: a byte order mark has to be seen, not skipped.
-    # A zero byte is dropped, as bash drops it when wireroost.sh reads the file.
     try {
-        $text = $utf8.GetString([System.IO.File]::ReadAllBytes($cfgPath)).Replace([string][char]0, '')
+        $bytes = [System.IO.File]::ReadAllBytes($cfgPath)
+        $text = $utf8.GetString($bytes)
     } catch {
         if ($haveProfile) { Fail "cannot read the profile ${profileName}: $cfg. Check the name, or run the setup command that wireroost add printed for this participant" }
         Fail "cannot read the curl profile: $cfg"
     }
+    # A text file has no zero byte, and what becomes of one differs: this
+    # script, the versions of bash that run wireroost.sh and curl would each
+    # read another line, another address among them.
+    if ([Array]::IndexOf($bytes, [byte]0) -ge 0) {
+        Fail "the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero bytes: $cfg"
+    }
+    $bytes = $null
     # A line that begins with the UTF-8 byte order mark is not accepted: curl
     # takes the mark for a part of an option name (it skips spaces and tabs
     # before it), and what it does then depends on its version: the line is

@@ -363,7 +363,8 @@ mod tests {
             std::env::temp_dir().join(format!("{COMMAND}-managed-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        // `path_for` gives real paths, and on macOS the temporary directory is behind a link.
+        dir.canonicalize().unwrap()
     }
 
     fn person(name: &str, token: &str, chats: &[&str]) -> Participant {

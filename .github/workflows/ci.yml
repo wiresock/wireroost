@@ -1,5 +1,5 @@
-# CI for WireRoost: formatting, clippy, unit tests, acceptance scenarios with PowerShell 7,
-# the page test, and the confidentiality guard.
+# CI for WireRoost: formatting, clippy, unit tests, acceptance scenarios with PowerShell 7
+# (on Linux and on macOS), the page test, and the confidentiality guard.
 #
 # Template kept outside .github/workflows/ in the private development repository, where
 # GitHub Actions does not run it; the export to the public repository places it in
@@ -70,6 +70,34 @@ jobs:
       - name: PowerShell 7
         shell: pwsh
         run: $PSVersionTable.PSVersion.ToString()
+      - run: python3 tests/acceptance.py target/release/wireroost
+
+  macos-rust:
+    name: clippy, test (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  macos-acceptance:
+    name: Acceptance scenarios (macOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: The bash and the PowerShell the wrappers run in
+        run: |
+          bash --version
+          pwsh --version
       - run: python3 tests/acceptance.py target/release/wireroost
 
   page:

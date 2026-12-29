@@ -50,6 +50,28 @@ NAMES = ["alice", "win/builder", "mac/reviewer", "lab/tester", "mac/new", "mac/a
 OWNER = "alice"
 
 
+def process_running(pid):
+    """Whether a process with this ID is running (one that ended and waits to be collected is not)."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    # There is no /proc on macOS.
+    state = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, timeout=30).stdout.strip()
+    return state != "" and not state.startswith("Z")
+
+
+def unwritable_output():
+    """An open file that takes no output: every write to it fails, as on a full disk. macOS has no
+    /dev/full; there it is a file that is open for reading only."""
+    if os.path.exists("/dev/full"):
+        return open("/dev/full", "w")
+    return open("/dev/null")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -2636,18 +2658,21 @@ def e_participant_commands(srv):
     # A terminal, a pipe and a file are where output is read: the participant is added.
     master, slave = pty.openpty()
     try:
-        p = subprocess.run(srv.runner + [srv.binary, "add", "mac/on-terminal", "--config", path], stdout=slave,
-                           stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=60)
-        assert p.returncode == 0, (p.returncode, p.stderr)
-        shown_there = b""
-        while select.select([master], [], [], 0.5)[0]:
-            try:
-                piece = os.read(master, 65536)
-            except OSError:
+        p = subprocess.Popen(srv.runner + [srv.binary, "add", "mac/on-terminal", "--config", path], stdout=slave,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        # Read while the command runs, as a terminal does: on macOS one holds about a thousand bytes, and the
+        # command waits for somebody to take them.
+        shown_there, deadline = b"", time.time() + 60
+        while True:
+            ended = p.poll() is not None                # asked first: what it wrote before its end is read below
+            if select.select([master], [], [], 0.5)[0]:
+                shown_there += os.read(master, 65536)
+            elif ended:
                 break
-            if not piece:
-                break
-            shown_there += piece
+            elif time.time() > deadline:
+                p.kill()
+        err = p.communicate()[1]
+        assert p.returncode == 0, (p.returncode, err)
         assert TOKEN_LINE.search(shown_there.decode("utf-8", "replace").replace("\r\n", "\n")), shown_there[:300]
     finally:
         os.close(master)
@@ -2748,8 +2773,17 @@ def e_output_gone(srv):
           "nothing is changed")
 def e_odd_arguments(srv):
     work = os.path.join(os.fsencode(srv.dir), b"odd-\xff-dir")
-    os.mkdir(work)
-    path = os.path.join(work, b"caf\xe9.toml")
+    config, backup, odd_names = b"caf\xe9.toml", b"copy-\xff.db", True
+    try:
+        os.mkdir(work)
+    except OSError as e:
+        if e.errno != errno.EILSEQ:
+            raise
+        # The file system of macOS takes no name that is not UTF-8: the paths are ordinary there, and the
+        # other arguments as odd as elsewhere.
+        work, config, backup, odd_names = os.path.join(os.fsencode(srv.dir), b"odd-dir"), b"cafe.toml", b"copy.db", False
+        os.mkdir(work)
+    path = os.path.join(work, config)
     with open(path, "w", encoding="utf-8") as f:
         f.write('listen = "127.0.0.1:8099"\ndb_path = "people.db"\n')
     p = cli(srv, "add", "alice", "--owner", "--config", path)
@@ -2763,7 +2797,7 @@ def e_odd_arguments(srv):
     p = cli(srv, "remove", "lab/tester", "--config", path)
     assert p.returncode == 0, (p.returncode, p.stderr)
     body = open(path, "rb").read()
-    assert sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    assert sorted(os.listdir(work)) == [config], os.listdir(work)
 
     not_text = "is not valid UTF-8: only a path may hold such bytes"
     for args, say in (([b"caf\xe9"], "unknown command 'caf\ufffd'"),
@@ -2781,21 +2815,22 @@ def e_odd_arguments(srv):
                       (["check-db", b"--\xff"], "unexpected argument '--\ufffd'")):
         p = cli(srv, *args)
         assert p.returncode == 1 and p.stdout == "" and say in p.stderr and "panicked" not in p.stderr, (args, p.returncode, p.stderr)
-    assert open(path, "rb").read() == body and sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    assert open(path, "rb").read() == body and sorted(os.listdir(work)) == [config], os.listdir(work)
 
     # The new file of a backup may have any name. Its directory has to be UTF-8, because SQLite is given
     # the path of the copy as text; a directory that is not is refused in so many words and stays empty.
     out = os.path.join(os.fsencode(srv.dir), b"odd-out")
     os.mkdir(out)
-    copy = os.path.join(out, b"copy-\xff.db")
+    copy = os.path.join(out, backup)
     p = cli(srv, "backup", "--config", srv.cfg_path, copy)
     assert p.returncode == 0 and p.stdout.startswith("Backup written to "), (p.returncode, p.stdout, p.stderr)
-    assert os.listdir(out) == [b"copy-\xff.db"], os.listdir(out)
+    assert os.listdir(out) == [backup], os.listdir(out)
     p = cli(srv, "check-db", "--standalone", copy)
     assert p.returncode == 0 and "schema version 2" in p.stdout, (p.returncode, p.stdout, p.stderr)
-    p = cli(srv, "backup", "--config", srv.cfg_path, os.path.join(work, b"copy.db"))
-    assert p.returncode == 1 and "is not a UTF-8 path" in p.stderr, (p.returncode, p.stderr)
-    assert sorted(os.listdir(work)) == [b"caf\xe9.toml"], os.listdir(work)
+    if odd_names:
+        p = cli(srv, "backup", "--config", srv.cfg_path, os.path.join(work, b"copy.db"))
+        assert p.returncode == 1 and "is not a UTF-8 path" in p.stderr, (p.returncode, p.stderr)
+    assert sorted(os.listdir(work)) == [config], os.listdir(work)
 
 
 @scenario("wireroost check and serve refuse a configuration the server cannot run with: a listen that is not an "
@@ -3449,11 +3484,7 @@ class BackgroundJob:
         os.waitpid(shell, 0)
 
     def running(self):
-        try:
-            with open(f"/proc/{self.pid}/stat") as f:
-                return f.read().rsplit(") ", 1)[1][0] != "Z"
-        except OSError:
-            return False
+        return process_running(self.pid)
 
     def log(self):
         with open(self.own.log_path, encoding="utf-8", errors="replace") as f:
@@ -3524,6 +3555,78 @@ def e_terminal_outlived(srv):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class NohupJob(BackgroundJob):
+    """A server started in a terminal as `nohup wireroost serve > server.log 2>&1 &`. The "shell" stays until the
+    terminal is closed; it then passes the hangup on to the job, as a shell does, and goes."""
+
+    def __init__(self, srv, workdir):
+        self.own = Server(srv.binary, srv.runner, workdir)
+        cmd = ["nohup"] + srv.runner + [srv.binary, "serve", "--config", self.own.cfg_path]
+        told, tell = os.pipe()
+        self.shell, self.master = pty.fork()
+        if self.shell == 0:
+            try:
+                job = os.fork()
+                if job == 0:
+                    os.setpgid(0, 0)
+                    log = os.open(self.own.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    os.dup2(log, 1)
+                    os.dup2(log, 2)         # the input is on the terminal: what becomes of it is up to nohup
+                    os.execvpe(cmd[0], cmd, dict(os.environ, NO_COLOR="1"))
+
+                def hangup(*_):
+                    os.kill(job, signal.SIGHUP)
+                    time.sleep(0.5)         # the job looks at its terminal while the shell is still there
+                    os._exit(0)
+
+                signal.signal(signal.SIGHUP, hangup)
+                os.write(tell, str(job).encode())
+                while True:
+                    signal.pause()
+            finally:
+                os._exit(1)
+        os.close(tell)
+        self.pid = int(os.read(told, 32))
+        os.close(told)
+
+    def close_terminal(self):
+        super().close_terminal()
+        if self.shell is not None:
+            os.waitpid(self.shell, 0)
+            self.shell = None
+
+
+@scenario("A server started with nohup in a terminal, its log in a file: it goes on when the terminal is closed and "
+          "the shell passes the hangup on; a SIGHUP reloads the participants, also right after that")
+def e_terminal_nohup(srv):
+    if not shutil.which("nohup"):
+        raise Skip("nohup is not installed")
+    work = tempfile.mkdtemp(prefix="wireroost-nohup-")
+    job = NohupJob(srv, work)
+    own = job.own
+    try:
+        wait_until("the server under nohup answers", lambda: port_open(own.port))
+        lab = own.client("lab/tester")
+        first = lab.send("nohup", "while the terminal was open")
+        assert 'why="SIGHUP"' not in job.log(), job.log()
+        job.close_terminal()
+        # In the first seconds a signal would be taken for the hangup if the server went by its terminal.
+        token = add_participant(own, "mac/guest")
+        os.kill(job.pid, signal.SIGHUP)
+        wait_until("the new token is accepted", lambda: Client(own.port, token).json("GET", "/chats")[0] == 200)
+        assert job.running() and "the terminal the server was started from was closed" not in job.log(), job.log()
+        second = lab.send("nohup", "after the terminal was closed")
+        status, data = own.client(OWNER).history("nohup")
+        assert status == 200 and [m["id"] for m in data["messages"]] == [first, second], (status, data)
+        os.kill(job.pid, signal.SIGTERM)
+        wait_until("the server stops on SIGTERM", lambda: not job.running(), timeout=15)
+        assert "stop signal received" in job.log(), job.log()
+    finally:
+        job.kill()
+        own.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 class TeePipeline:
     """A server started in a terminal as `wireroost serve | tee server.log`: the log goes through a pipe to `tee`,
     the input and the error stream stay on the terminal. The "shell" passes a hangup on to both programs, as a
@@ -3591,14 +3694,6 @@ class TeePipeline:
             except OSError:
                 return
 
-    @staticmethod
-    def running(pid):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                return f.read().rsplit(") ", 1)[1][0] != "Z"
-        except OSError:
-            return False
-
     def exited(self):
         """True when the server has ended; its wait status is then in `status`."""
         if self.status is None and os.path.exists(self.status_path):
@@ -3620,7 +3715,7 @@ class TeePipeline:
     def kill(self):
         self.close_terminal()
         for pid in (self.pid, self.tee):
-            if self.running(pid):
+            if process_running(pid):
                 os.kill(pid, signal.SIGKILL)
         if self.shell is not None:
             os.waitpid(self.shell, 0)
@@ -3666,10 +3761,10 @@ def e_terminal_tee(srv):
         first = lab.send("tee", "while tee was there")
         assert no_log not in pipe.output, pipe.output
         os.kill(pipe.tee, signal.SIGKILL)
-        wait_until("tee is gone", lambda: not pipe.running(pipe.tee))
+        wait_until("tee is gone", lambda: not process_running(pipe.tee))
         second = lab.send("tee", "after tee was gone")
         wait_until("the server says that it cannot write its log", lambda: no_log in pipe.output)
-        assert pipe.running(pipe.pid) and not pipe.exited(), pipe.output
+        assert process_running(pipe.pid) and not pipe.exited(), pipe.output
         status, data = own.client(OWNER).history("tee")
         assert status == 200 and [m["id"] for m in data["messages"]] == [first, second], (status, data)
         os.kill(pipe.pid, signal.SIGTERM)
@@ -4155,6 +4250,19 @@ def fresh_home(srv, tag):
     return tempfile.mkdtemp(prefix=f"home of {tag}-", dir=srv.dir)
 
 
+def in_home(home):
+    """The variables that give a program another home directory. .NET, and so PowerShell, does not go by HOME
+    on macOS: the system tells it where the application data is, and CFFIXED_USER_HOME is what the system goes by."""
+    return {"HOME": home, "CFFIXED_USER_HOME": home} if sys.platform == "darwin" else {"HOME": home}
+
+
+def powershell_folder(home):
+    """The directory of wireroost.ps1 and its profiles in a home directory: in LocalApplicationData, which
+    outside Windows is one directory on macOS and another one elsewhere."""
+    data = ("Library", "Application Support") if sys.platform == "darwin" else (".local", "share")
+    return os.path.join(home, *data, "wireroost")
+
+
 def files_under(top):
     found = []
     for folder, _, names in os.walk(top):
@@ -4462,21 +4570,21 @@ def e_setup_ps(srv):
     lab = srv.client("lab/tester")
 
     def run_in(home, command):
-        env = {"PATH": os.environ["PATH"], "HOME": home, "POWERSHELL_TELEMETRY_OPTOUT": "1", "NO_COLOR": "1"}
+        env = {"PATH": os.environ["PATH"], **in_home(home), "POWERSHELL_TELEMETRY_OPTOUT": "1", "NO_COLOR": "1"}
         return subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-Command", command], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                               env=env, timeout=180)
 
     def installed(home):
         """What the command left in its own directory; PowerShell keeps caches of its own elsewhere in the home."""
-        return files_under(os.path.join(home, ".local", "share", "wireroost"))
+        return files_under(powershell_folder(home))
 
     try:
         token, out = added(srv, "mac/setup-ps", "--url", url + "/")
         command = setup_commands(out)[1]
         wait_until("the new token is accepted", lambda: token_status(srv, token) == 200)
         home = fresh_home(srv, "ps")
-        folder = os.path.join(home, ".local", "share", "wireroost")     # LocalApplicationData outside Windows
+        folder = powershell_folder(home)
         wrapper, profile = os.path.join(folder, "wireroost.ps1"), os.path.join(folder, "mac_setup-ps.curl")
 
         p = run_in(home, command)
@@ -4594,7 +4702,7 @@ def e_setup_ps(srv):
         # quotes) and a space in its name: the command works there, and the call line it prints is quoted so
         # that it works as it is written.
         nasty = nasty_home(srv, "ps", extra="\u2018\u2019 ")
-        in_nasty = os.path.join(nasty, ".local", "share", "wireroost")
+        in_nasty = powershell_folder(nasty)
         p = run_in(nasty, command)
         assert p.returncode == 0 and p.stderr == "" and "WireRoost is set up" in p.stdout, (p.stdout, p.stderr)
         assert installed(nasty) == ["mac_setup-ps.curl", "wireroost.ps1"] and mode_of(in_nasty) == 0o700
@@ -4609,7 +4717,7 @@ def e_setup_ps(srv):
         p = run_in(wrong, command.replace(token, "0" * 64))
         assert p.returncode != 0 and "is set up" not in p.stdout, (p.returncode, p.stdout, p.stderr)
         assert "the token does not match" in p.stderr and "the connection check failed" in p.stderr, p.stderr
-        assert mode_of(os.path.join(wrong, ".local", "share", "wireroost", "mac_setup-ps.curl")) == 0o600
+        assert mode_of(os.path.join(powershell_folder(wrong), "mac_setup-ps.curl")) == 0o600
         assert installed(wrong) == ["mac_setup-ps.curl", "wireroost.ps1"], installed(wrong)
         # The new profile cannot be written (something else has its temporary name): the command stops,
         # and the profile that works stays whole, with its token and its mode.
@@ -5383,7 +5491,7 @@ class Wrapper:
         """Where this wrapper looks for the profile of --profile NAME; the setup commands write there."""
         if self.kind == "sh":
             return os.path.join(home, ".config", "wireroost")
-        return os.path.join(home, ".local", "share", "wireroost")        # LocalApplicationData outside Windows
+        return powershell_folder(home)
 
     def run_in(self, home, *args, env=None, timeout=60, cwd=None, moved_to=None):
         """A call that is given a home directory and nothing else: no WIREROOST_ variable unless env sets it.
@@ -5392,7 +5500,7 @@ class Wrapper:
         that first changes to that directory: cd in bash, Set-Location in PowerShell, which moves the
         location of PowerShell and leaves the directory of the process where it was."""
         full_env = {k: v for k, v in os.environ.items() if not k.startswith("WIREROOST_") and k != "XDG_DATA_HOME"}
-        full_env.update(HOME=home, POWERSHELL_TELEMETRY_OPTOUT="1", NO_COLOR="1")
+        full_env.update(in_home(home), POWERSHELL_TELEMETRY_OPTOUT="1", NO_COLOR="1")
         full_env.update(env or {})
         cmd = self.cmd + list(args)
         if moved_to is not None:
@@ -5529,7 +5637,7 @@ def e_wrapper_read(srv, w):
     builder = srv.client("win/builder")
     ids = [builder.send(chat, f"m{i} " + "д" * 100) for i in range(3)]
     # The output did not take the page: there must be no acknowledgement.
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = w.run("lab/tester", "read", chat, stdout=full)
     assert rc == 4 and "is not acknowledged" in err, (rc, err)
     r, wr = os.pipe()
@@ -6887,12 +6995,12 @@ def e_wrapper_errors(srv, w):
     # the command did is done, and a send says so: the message is there, and the key finds its ID.
     for args in (["chats"], ["agents"], ["help"], ["history", chat], ["get", chat, str(spoken)], ["get", chat, str(spoken), "--raw"],
                  ["inbox"], ["ack", chat, str(spoken)], ["status", "idle"]):
-        with open("/dev/full", "w") as full:
+        with unwritable_output() as full:
             rc, out, err = w.run("lab/tester", *args, stdout=full)
         # (wireroost.sh has a line of cat before its own.)
         assert rc == 4 and err.endswith("wireroost: the answer could not be written to the output\n"), (args, rc, err)
         assert err.count("\n") <= 2 and err.count("wireroost:") == 1, (args, err)
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = w.run("lab/tester", "send", chat, "--key", f"w5-full-{w.tag}", "sent, and the answer lost", stdout=full)
     assert rc == 4 and err.endswith("wireroost: the message was sent, but the answer with its ID could not be written to the output\n"
                                     f"wireroost: to repeat this send without a duplicate, add --key w5-full-{w.tag}\n"), (rc, err)
@@ -7058,7 +7166,7 @@ def e_wrapper_wait(srv, w):
         rc, out, err = waited("--keep", "--timeout", raw)
         assert rc == 0 and w.ids(out) == [kept] and log.new(chat)[-1]["wait"] == asked, (raw, rc, out, err)
     # The output did not take the page: no acknowledgement, as with read.
-    with open("/dev/full", "w") as full:
+    with unwritable_output() as full:
         rc, out, err = waited(stdout=full)
     assert rc == 4 and "is not acknowledged" in err and mine.new_ids(chat) == [kept], (rc, err)
     if not w.as_json:
@@ -7212,28 +7320,19 @@ def e_wrapper_wait(srv, w):
                 wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
                 time.sleep(0.5)
                 curl = log.pids()[started]
-                assert p.poll() is None and not process_gone(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
+                assert p.poll() is None and process_running(curl) and len(os.listdir(temporary)) >= 2, os.listdir(temporary)
                 p.send_signal(sig)
                 out, err = p.communicate(timeout=20)             # at once, not when curl is done two minutes later
             finally:
                 if p.poll() is None:
                     p.kill()
             assert (p.returncode, out, err) == (128 + sig, b"", b""), (sig, p.returncode, out, err)
-            wait_until("the curl of the stopped wrapper is gone", lambda: process_gone(curl), timeout=5)
+            wait_until("the curl of the stopped wrapper is gone", lambda: not process_running(curl), timeout=5)
             assert os.listdir(temporary) == [], (sig, os.listdir(temporary))
             later = sender.send(room, "after the wrapper was stopped")
             time.sleep(0.5)
             assert os.listdir(temporary) == [], (sig, os.listdir(temporary))   # nobody was left to write it down
             assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
-
-
-def process_gone(pid):
-    """No process with this ID is running (one that ended and waits to be collected counts as gone)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
-    except OSError:
-        return True
 
 
 def usage_text(kind):
@@ -7255,7 +7354,7 @@ BAD_ADDRESS = ("the server address in the profile is not valid: it must start wi
           "address in the profile; the older WIREROOST_URL with WIREROOST_CURL_CONFIG works as before, also with a "
           "relative path after a change of directory and with a path that is not a regular file; a missing "
           "profile, a name that is not a participant name, a profile without an address or with a bad one, a "
-          "byte order mark at the start of the profile or of a later line and no profile at all end with code 1 and the same message "
+          "byte order mark at the start of the profile or of a later line, a zero byte in it and no profile at all end with code 1 and the same message "
           "in both wrappers; the token stays in the file")
 def e_wrapper_profiles(srv, w):
     chat = f"w6-{w.tag}"
@@ -7351,10 +7450,25 @@ def e_wrapper_profiles(srv, w):
     # The address line may stand anywhere in the file, the last line may lack its line end.
     write(c, header(c) + "# a note\n" + address(url)[:-1])
     assert you("--profile", c) == c
-    # A zero byte in the line is dropped by both wrappers alike: the address they go to is the same.
-    write(c, address(dead.replace("127", "12\x007")) + header(c))
-    rc, out, err = call("--profile", c, "agents")
-    assert rc == 1 and out == "" and f"wireroost: server {dead} is unreachable" in err, (rc, out, err)
+    # A profile with a zero byte anywhere is refused before any request. bash 3.2, the bash of macOS, ends a line
+    # there: the token went to the address up to that byte, here to a server that is not WireRoost.
+    foreign = Foreign()
+    try:
+        zero = ("the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero "
+                "bytes: ")
+        for text in (address(foreign.url + "\x001") + header(c), address(foreign.url) + header(c).replace("Bearer ", "Bearer \0"),
+                     address(foreign.url) + header(c) + "\0", "\0" + address(foreign.url) + header(c),
+                     (address(foreign.url) + header(c)).encode("utf-16")):
+            path = write(c, text)
+            refused("--profile", c, "agents", say=zero + path)
+            refused("--profile", c, "send", chat, "not to be sent", WIREROOST_URL=foreign.url, say=zero + path)
+            refused("agents", WIREROOST_CURL_CONFIG=path, say=zero + path)
+            refused("agents", WIREROOST_CURL_CONFIG=path, WIREROOST_URL=foreign.url, say=zero + path)
+        assert foreign.asked == [], foreign.asked
+        write(c, address(foreign.url) + header(c))                     # without the byte the same profile leads there
+        assert call("--profile", c, "agents")[0] != 1 and foreign.asked, foreign.asked
+    finally:
+        foreign.close()
 
     # A relative path in WIREROOST_CURL_CONFIG is a path in the directory the call is made from, for the
     # wrapper as for curl, also when a shell session moved there after it started: the address and the
@@ -8581,7 +8695,7 @@ def main():
                      e_inbox, e_inbox_wait, e_readers_requests, e_search, e_text_format,
                      e_storage, e_storage_reclaim, e_full_disk, e_timeouts, e_bounds, e_large_downloads, e_dropped_sender,
                      e_participant_commands, e_live_add, e_live_remove, e_reload_invalid, e_slow_edit, e_terminal,
-                     e_terminal_outlived, e_terminal_tee, e_served_wrappers, e_setup_address, e_help_address,
+                     e_terminal_outlived, e_terminal_nohup, e_terminal_tee, e_served_wrappers, e_setup_address, e_help_address,
                      e_setup_sh, e_setup_ps, e_log, e_session, e_manage_participants, e_two_servers, e_one_store_one_server]
         for kind in ("sh", "ps1"):
             scenarios += [for_wrapper(fn, kind) for fn in (e_wrapper, e_wrapper_read, e_wrapper_args,
