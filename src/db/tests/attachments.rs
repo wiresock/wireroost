@@ -298,13 +298,17 @@ fn a_file_without_room_on_the_disk_is_refused_and_nothing_is_written() {
     let mut db = TestDb::open(Synchronous::Normal);
     db.send(db.message("c", LAB, "one"));
     let before = everything(&db);
-    // The threshold as high as what is free: a message still goes, a file
-    // of this size does not.
+    // The disk has room above the threshold for the file once and not twice:
+    // a message still goes, this file does not. The file is far larger than
+    // the server takes, so that what other programs write and delete on this
+    // disk meanwhile makes no difference; its bytes are never read.
+    const LARGE: usize = 256 * 1024 * 1024;
     let free = free_bytes(&db.dir).unwrap();
-    let mut m = db.with_file("c", BUILDER, "a.bin", &bytes(8 * 1024 * 1024));
+    let mut m = db.with_file("c", BUILDER, "a.bin", b"a");
+    m.attachment.as_mut().unwrap().data = vec![0; LARGE];
     m.storage = Arc::new(Storage {
         dir: db.dir.clone(),
-        min_free: free - 8 * 1024 * 1024,
+        min_free: free - LARGE as u64,
     });
     let e = refused(post(&mut db.conn, m));
     assert_eq!(e.status, StatusCode::INSUFFICIENT_STORAGE);
