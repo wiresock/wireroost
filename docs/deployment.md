@@ -170,8 +170,9 @@ that file for the default database path; for another name or a symlink, see
 [Participants managed on the web page](participants.md#participants-managed-on-the-web-page).
 Keep both configuration files private, and omit the empty lock file.
 
-If the backup fails or `check-db` does not print OK, `sudo systemctl start wireroost` goes on with
-the old version and nothing has changed. `check` of the new version can be run before all this too,
+Do not install 0.4.0 unless the backup and the configuration and binary copies all succeeded
+and `check-db` printed OK. If a step fails before installing 0.4.0,
+`sudo systemctl start wireroost` goes on with the old version and nothing has changed. `check` of the new version can be run before all this too,
 from any path and next to the running 0.3.3: it says the same about the upgrade and touches nothing.
 
 On a disk that is short of space the server starts without the upgrade, takes no files meanwhile
@@ -215,8 +216,8 @@ Then there are two ways, both with the server stopped:
   ```bash
   sudo systemctl stop wireroost
   sudo install -m 755 /usr/local/bin/wireroost-0.3.3 /usr/local/bin/wireroost
-  wireroost version   # wireroost 0.3.3
-  # Set BACKUP in restore.sh to before-schema-2.db, then:
+  /usr/local/bin/wireroost version   # wireroost 0.3.3
+  # Set BACKUP in restore.sh to /var/backups/wireroost/before-schema-2.db, then:
   sudo bash restore.sh
   ```
 

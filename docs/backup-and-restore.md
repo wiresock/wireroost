@@ -160,14 +160,14 @@ finish() {
       ;;
     stopped)
       rm -f "$NEW"
-      say "FAILED. The database was not touched. Start the server again: systemctl start wireroost"
+      say "FAILED. The database was not touched. Keep the service stopped until the binary and configuration match the database."
       ;;
     switching)
       if [ ! -e "$NEW" ]; then
         say "The backup is in place, but a later step FAILED: see systemctl status wireroost."
       elif put_back; then
         rm -f "$NEW"
-        say "FAILED. The old database is back in place. Start the server again: systemctl start wireroost"
+        say "FAILED. The old database is back in place. Keep the service stopped until the binary and configuration match the database."
       else
         say "FAILED, and so did putting the old database back. $DB is locked (mode 000), so the"
         say "server does not start on it. Follow 'Going back to the old database' in the README."
@@ -228,20 +228,25 @@ phase=done
 say "done. The old database is in $SAFE: keep it until you have checked the server."
 ```
 
-8. Check the restored server: `GET /version` shows the `installation_id` of the backup (its start
-   is in the backup's file name), and the history of a chat, its readers
+8. Check the restored server: `GET /version` shows the `installation_id` of the backup (printed
+   by `check-db --standalone`; the default backup name also includes its start), and the history of a chat, its readers
    (`GET /c/{chat}/readers`) and the statuses (`GET /agents`) are as they were at the time of the
    backup. Only then remove the safety directory.
 
-**When a step fails**, the script stops, undoes what it can and says what state it left:
+**When a step fails**, the script stops, undoes what it can and says what state it left.
+Before starting the service, select the binary and configuration for the database that is
+actually in place. The restart hints from the script and the table below assume that they match.
+For a failed 0.4.0-to-0.3.3 rollback before the rename, keep the service stopped and retry the
+restore with 0.3.3, or put 0.4.0 and its compatible configuration back before restarting on the
+old schema-2 database. After a successful rename, keep 0.3.3 for the restored schema-1 backup.
 
 | Failed step | State | What to do |
 |---|---|---|
-| 1, 2 | The server runs on, nothing was touched | Fix the cause, run the script again |
-| 3, 4 | The old database is in place, untouched; the server may be stopped | `systemctl start wireroost`, or run the script again |
+| 1, 2 | The server and its database were not touched | Fix the cause, run the script again |
+| 3, 4 | The old database is in place, untouched; the server may be stopped | Run the script again, or select the version and configuration compatible with the original database before starting the service |
 | 5, or 6 (before the rename) | The script puts the side files back and unlocks the old database | The same |
 | 5, or 6 (before the rename), and putting it back failed too | The old database is locked, the server refuses to start | [Go back by hand](#going-back-to-the-old-database) |
-| 6 (after the rename), 7 | The backup is in place and stays there; the server may be stopped | Check the file system and the log, then `systemctl start wireroost`, or see why it failed with `systemctl status wireroost` |
+| 6 (after the rename), 7 | The backup is in place and stays there; the server may be stopped | Check the file system and the log, then start the intended restore version with compatible configuration, or see why it failed with `systemctl status wireroost` |
 
 An old `-wal` or `-journal` must never lie next to the new file: SQLite would replay it into the
 restored database. The old main file must not be left without its `-wal` either: after a crash
@@ -251,13 +256,15 @@ while its side files are gone, and why `db_path` is never without a file.
 
 The script is not a transaction. `kill -9` or a power failure ends it without the clean-up:
 
-- Before step 5 the old database is complete and the server starts on it. The file
-  `wireroost.db.restoring` may be left; the next run asks you to remove it.
+- Before step 5 the old database is complete. Start the service on it only with a compatible
+  binary and configuration. The file `wireroost.db.restoring` may be left; the next run asks
+  you to remove it.
 - Between the lock of step 5 and the rename of step 6, normally a moment, the database stays
   locked and the server refuses to start ("unable to open database file"). Go back by hand as
   below, then restore again. The lock is only set once the safety copy is complete and compared,
   so the copy can be relied on then.
-- After the rename the backup is in place, and `systemctl start wireroost` completes the restore.
+- After the rename the backup is in place. With the intended binary and compatible configuration
+  selected, `systemctl start wireroost` completes the restore.
 
 The lock stops a server that runs as an ordinary user, as the service does; it does not stop one
 that runs as root. Nothing else may use the database during the restore.
@@ -279,6 +286,12 @@ be the wrong one (what was written since the restore is then lost). Run it as an
 the same way, as a script with `sudo bash`; if it is cut off, run it again. Do not use it with the
 directory of a restore that failed in step 4: that copy may be incomplete, and the database
 itself was not touched then.
+
+The recovery script also starts the installed binary at the end. Stop the service and select the
+version and configuration compatible with the database in the safety directory before running
+it. If recovering the schema-2 database that preceded a 0.4.0-to-0.3.3 rollback, select 0.4.0
+with its compatible configuration, not 0.3.3. To retry the rollback afterward, stop the service
+again and select 0.3.3 and compatible configuration before restoring the pre-upgrade backup.
 
 ```bash
 #!/usr/bin/env bash
