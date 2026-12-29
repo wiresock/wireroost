@@ -221,6 +221,11 @@ try {
 # taken from it has to agree with $args in everything that -File leaves
 # alone, the arguments that do not start with a dash.
 $all = @($args | ForEach-Object { [string]$_ })
+# Whether the process was started for this call alone (-File), so that it may be
+# ended with it: see the end of the file. In doubt it was not. A program that
+# runs this script inside itself does so in another runspace than the first,
+# whatever its command line is.
+$script:ownProcess = $false
 if (-not $MyInvocation.Line -and $PSCommandPath -and $Host.Name -ceq 'ConsoleHost') {
     try {
         $given = @([Environment]::GetCommandLineArgs())
@@ -233,6 +238,8 @@ if (-not $MyInvocation.Line -and $PSCommandPath -and $Host.Name -ceq 'ConsoleHos
             break
         }
         if ($at -gt 0) {
+            $options = @($given[0..($at - 1)] | Select-Object -Skip 1)
+            $script:ownProcess = [runspace]::DefaultRunspace.Id -eq 1 -and @($options -match '\A[-/](noe[a-z]*|c|com[a-z]*|cwa)\z').Count -eq 0
             $tail = @()
             if ($at + 1 -lt $given.Count) { $tail = @($given[($at + 1)..($given.Count - 1)]) }
             # The arguments with a dash are not compared: PowerShell cuts one
@@ -695,6 +702,7 @@ function Write-New([string]$path) {
 # the thread that gets the signal, so what is to be done is put together as an
 # expression of .NET. Returns what has to be disposed of to end this.
 function Watch-Signals([string[]]$files) {
+    if (-not $script:ownProcess) { return }
     if (-not ('System.Runtime.InteropServices.PosixSignalRegistration' -as [type]) -or [System.IO.Path]::DirectorySeparatorChar -ne '/') { return }
     $make = [System.Linq.Expressions.Expression]
     $delete = [System.IO.File].GetMethod('Delete', [type[]]@([string]))
@@ -1313,12 +1321,11 @@ Exit-With 0
 } finally {
     # Ctrl-C: PowerShell stops the script, runs only this block and would exit
     # with code 0, as if all had gone well. The code is that of wireroost.sh.
-    # In a session that has called the script, only the script ends.
+    # In a session or a program that has called the script, only the script ends.
     if (-not $script:ended) {
         foreach ($file in @($tmpOut, $tmpIn, $tmpHdr)) {
             if ($file) { try { [System.IO.File]::Delete($file) } catch { } }
         }
-        $given = @([Environment]::GetCommandLineArgs())
-        if (-not $MyInvocation.Line -and $Host.Name -ceq 'ConsoleHost' -and -not ($given -match '\A[-/]noe')) { [Environment]::Exit(130) }
+        if ($script:ownProcess) { [Environment]::Exit(130) }
     }
 }

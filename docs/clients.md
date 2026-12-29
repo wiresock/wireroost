@@ -386,12 +386,13 @@ API.
 `SIGHUP` or `SIGQUIT`, as when an agent's tool gives up on a long `wait` and kills it) ends its
 curl, removes its temporary files and exits with 128 plus the number of the signal. Nothing is
 acknowledged, so the messages it was waiting for come again. `wireroost.ps1` does the same on
-Ctrl-C (`SIGINT`), with exit code 130, when PowerShell was started for it (`-File`); called in a
-session, it ends and the session goes on. The other signals stop it without that, except while
-`download` writes its file: a PowerShell process that is killed runs no code of the script. Its curl then goes on
-until the server answers or its timer fires (the seconds asked for plus 15), and the temporary
-files stay in the temporary directory of the user, readable by that user only; the messages are
-not acknowledged there either.
+Ctrl-C (`SIGINT`), with exit code 130, when PowerShell was started for it (`-File`). Called in a
+session, or by a program that runs PowerShell inside itself, it ends when it is stopped, and the
+session or the program goes on. The other signals stop it without that, except while `download`
+writes its file in a PowerShell that was started for it: a PowerShell process that is killed runs no
+code of the script. Its curl then goes on until the server answers or its timer fires (the seconds
+asked for plus 15), and the temporary files stay in the temporary directory of the user, readable by
+that user only; the messages are not acknowledged there either.
 
 `inbox` answers the question "is there anything for me, and where" without a chat name. It
 prints the chats that have unread messages from other participants: how many, how many

@@ -7413,6 +7413,46 @@ def e_wrapper_wait(srv, w):
         time.sleep(0.5)
         assert ours() == [], (sig, ours())   # nobody was left to write it down
         assert mine.new_ids(room) == [later] and len(log.new(room)) == 1, (sig, log.new(room))
+    if w.kind == "sh":
+        return
+
+    # A program that runs the wrapper inside itself and stops it goes on: only the script ends, and cleans up.
+    host = '''
+$mode, $script, $chat = $args
+if ($mode -eq 'job') {
+    $job = Start-ThreadJob -StreamingHost $Host -FilePath $script -ArgumentList 'wait', $chat, '--timeout', '300'
+} else {
+    $space = [runspacefactory]::CreateRunspace($Host)
+    $space.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $space
+    [void]$ps.AddCommand($script).AddArgument('wait').AddArgument($chat).AddArgument('--timeout').AddArgument('300').BeginInvoke()
+}
+[void][Console]::In.ReadLine()
+if ($mode -eq 'job') { Stop-Job $job } else { $ps.Stop() }
+Start-Sleep -Milliseconds 300
+[Console]::Out.WriteLine('still here')
+exit 7
+'''
+    # The third is a program that has the name of the wrapper, so that the command line begins as in a call of it.
+    for mode, name in (("space", "host.ps1"), ("job", "host.ps1"), ("space", w.name)):
+        room = f"w10-host-{w.tag}-{mode}-{'own' if name == w.name else 'other'}"
+        path = os.path.join(srv.dir, f"host-{w.tag}-{len(name)}", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(host)
+        started = len(log.pids())
+        p = subprocess.Popen(w.cmd[:-1] + [path, mode, w.cmd[-1], room], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env)
+        try:
+            wait_until("the wrapper has sent its request", lambda: len(log.new(room)) == 1 and len(log.pids()) > started)
+            time.sleep(0.5)
+            out, err = p.communicate(b"stop\n", timeout=30)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        assert (p.returncode, out.split()) == (7, [b"still", b"here"]), (mode, name, p.returncode, out, err)
+        assert ours() == [], (mode, name, ours())
 
 
 def usage_text(kind):
