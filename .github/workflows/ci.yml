@@ -99,30 +99,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p wireroost-mcp --all-targets --locked -- -D warnings
-      # For now: the step did not end after the last test, and this shows what it waits for.
-      - run: cargo test -p wireroost-mcp --locked --no-run
-        timeout-minutes: 5
-      - name: cargo test -p wireroost-mcp --locked
-        shell: pwsh
-        timeout-minutes: 8
-        run: |
-          $test = Start-Process cargo -ArgumentList 'test -p wireroost-mcp --locked' -NoNewWindow -PassThru
-          $null = $test.Handle
-          if (-not $test.WaitForExit(120000)) {
-            Get-CimInstance Win32_Process |
-              Where-Object { $_.CommandLine -match 'wireroost|cargo|vctip' } |
-              Format-List ProcessId, ParentProcessId, Name, CommandLine
-            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-            Test-Path $cdb
-            Get-Process stub-*, wireroost* -ErrorAction SilentlyContinue | ForEach-Object {
-              $_ | Format-List Id, Name, HasExited, StartTime
-              $_.Threads | Format-Table Id, ThreadState, WaitReason
-              if (Test-Path $cdb) { & $cdb -p $_.Id -c '~*k 30; qd' }
-            }
-            taskkill /T /F /PID $test.Id
-            exit 1
-          }
-          exit $test.ExitCode
+      - run: cargo test -p wireroost-mcp --locked
 
   mcp-binaries:
     name: Release builds

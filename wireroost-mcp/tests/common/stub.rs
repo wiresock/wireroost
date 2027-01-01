@@ -109,9 +109,11 @@ impl Stub {
         let (shared, act) = (notes.clone(), Arc::new(act));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                // On Windows the sockets are shut down before the process ends, and every
+                // `accept` fails from then on: a thread for each of them would keep it from ending.
+                let Ok(stream) = stream else { return };
                 let (notes, act, tls) = (shared.clone(), act.clone(), tls.clone());
                 std::thread::spawn(move || {
-                    let stream = stream.unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(60)))
                         .unwrap();
