@@ -38,6 +38,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -1981,6 +1982,140 @@ def e_attachment_storage(srv):
         assert kept["old.txt"]["expired"] is True and kept["old.txt"]["sha256"] == sha256(b"old.txt"), kept
         assert "expired" not in kept["fresh.txt"], kept
         assert "It is no longer on the server]" in lab.text("GET", "/c/as-one?format=text")
+
+
+def ask_health(srv, *args):
+    """wireroost health, by default with the configuration of the server."""
+    return subprocess.run(srv.runner + [srv.binary, "health"] + list(args or ("--config", srv.cfg_path)),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          encoding="utf-8", timeout=30)
+
+
+@scenario("GET /health: 200 without a token while the database answers, with the version, the schema and the state of "
+          "the disk and nothing else, low below the free-space threshold, 503 when the database fails; wireroost "
+          "health asks it at the address of the configuration or at --url and exits with 0 or 1, also for a server "
+          "that is down, one that is silent and one that is not WireRoost")
+def e_health(srv):
+    with OwnServer(srv, "health") as own:
+        alice = own.client(OWNER)
+        alice.send("very-secret", "nobody outside may know of this")
+        version = alice.json("GET", "/version")[1]
+        status, headers, raw = alice.full("GET", "/health", auth=False)
+        assert status == 200 and headers["cache-control"] == "no-store", (status, headers)
+        assert json.loads(raw) == {"status": "ok", "version": version["version"], "schema": version["schema_version"],
+                                   "disk": "ok"}, raw
+        assert Client(own.port, "no-such-token").json("GET", "/health")[0] == 200
+        assert alice.json("POST", "/health", "")[0] == 405
+        url = f"http://127.0.0.1:{own.port}"
+        for args in ((), ("--url", url), (f"--url={url}/",)):
+            p = ask_health(own, *args)
+            assert (p.returncode, p.stdout, p.stderr) == (
+                0, f"WireRoost {version['version']} at 127.0.0.1:{own.port} works, disk ok\n", ""), (args, p)
+        for args, say in ((("--url", "https://127.0.0.1"), "plain HTTP only"), (("--url", "roost.local"), "--url: "),
+                          (("--url",), "--url needs an address"), (("now",), "unexpected argument 'now'"),
+                          (("--config", own.cfg_path + ".gone"), "could not read")):
+            p = ask_health(own, *args)
+            assert p.returncode == 1 and say in p.stderr and p.stdout == "", (args, p)
+        # A file that is broken by now: its lines hold hashes, and the output may go to a log.
+        broken = os.path.join(own.dir, "broken.toml")
+        with open(own.cfg_path) as f, open(broken, "w") as g:
+            g.write(f.read().replace('token_sha256 = "', "token_sha256 = ", 1))
+        p = ask_health(own, "--config", broken)
+        assert p.returncode == 1 and "does not parse at line" in p.stderr and "token_sha256" not in p.stderr, p
+
+        # A threshold no disk reaches: new messages are refused, and the server works.
+        own.stop()
+        own.write_config(min_free_mb=10**9)
+        own.start()
+        assert alice.post("very-secret", "no room")[0] == 507
+        assert alice.json("GET", "/health", auth=False)[1]["disk"] == "low"
+        p = ask_health(own)
+        assert p.returncode == 0 and p.stdout.endswith(" works, disk low\n"), p
+
+        # Somebody takes the messages away from under the server. (An answer is given again for a second.)
+        con = sqlite3.connect(os.path.join(own.dir, "test.db"))
+        con.execute("DROP TABLE messages")
+        con.commit()
+        con.close()
+        wait_until("the failure shows", lambda: alice.json("GET", "/health", auth=False)[0] == 503)
+        status, data = alice.json("GET", "/health", auth=False)
+        assert status == 503 and data == {"status": "unavailable", "version": version["version"],
+                                          "schema": version["schema_version"], "disk": "low"}, data
+        p = ask_health(own)
+        assert p.returncode == 1 and "does not work: HTTP 503" in p.stderr and p.stdout == "", p
+        own.stop()
+        p = ask_health(own)
+        assert p.returncode == 1 and p.stderr.startswith("wireroost: no answer from "), p
+    other = Foreign()
+    try:
+        for other.body in FOREIGN_BODIES + (b'{"status":"ok"}',):
+            p = ask_health(srv, "--url", other.url)
+            assert p.returncode == 1 and "is not a WireRoost server" in p.stderr, (other.body, p)
+    finally:
+        other.close()
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        started = time.time()
+        p = ask_health(srv, "--url", f"http://127.0.0.1:{silent.getsockname()[1]}")
+        assert p.returncode == 1 and "did not answer in time" in p.stderr and time.time() - started < 10, p
+
+
+METRIC_LINE = re.compile(r'(wireroost_[a-z_]+)((?:\{class="[2-5]xx"\})?) (\d+)')
+
+
+def metrics_of(client):
+    """The samples of GET /metrics, each metric with its help and type before it."""
+    status, headers, raw = client.full("GET", "/metrics")
+    assert status == 200 and headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8", (status, headers, raw)
+    found, described = {}, None
+    for line in raw.decode("utf-8").splitlines():
+        if line.startswith("# HELP "):
+            described = line.split()[2]
+        elif line.startswith("# TYPE "):
+            _, _, name, kind = line.split()
+            assert name == described and kind == ("counter" if name.endswith("_total") else "gauge"), line
+        else:
+            m = METRIC_LINE.fullmatch(line)
+            assert m and m.group(1) == described, line
+            found[m.group(1)[len("wireroost_"):] + m.group(2)] = int(m.group(3))
+    return found
+
+
+@scenario("GET /metrics: 404 for everyone unless metrics = true, then for an owner only (401, 403); messages, "
+          "acknowledgements, open waits, unanswered requests, the database, the files, the free space and the "
+          "responses in the text format of Prometheus, without the name of a chat or of a participant")
+def e_metrics(srv):
+    for who in NAMES[:2]:
+        assert srv.client(who).json("GET", "/metrics") == (404, {"error": "not found"}), who
+    assert srv.client(OWNER).request("GET", "/metrics", auth=False)[0] == 404
+    with OwnServer(srv, "metrics", metrics=True, attachment_total_mb=16) as own:
+        alice, builder = own.client(OWNER), own.client("win/builder")
+        assert builder.request("GET", "/metrics", auth=False)[0] == 401
+        assert builder.json("GET", "/metrics") == (403, {"error": "only the owner can read the metrics"})
+        first = metrics_of(alice)
+        assert first["messages_sent_total"] == first["acks_total"] == first["open_waits"] == 0, first
+        assert first["http_responses_total{class=\"4xx\"}"] == 2, first
+        ids = [builder.send("very-secret", f"m{i}", type="request", to="lab/tester") for i in range(3)]
+        for status in (201, 200):                               # a repeat is no new message
+            assert alice.post("very-secret", "once", key="k", reply_to=ids[0], ack=ids[0])[0] == status
+        own.client("lab/tester").send("very-secret", "done", reply_to=ids[1])
+        assert alice.ack("very-secret", ids[2])[0] == 200
+        assert attach(alice, "very-secret", "a.bin", b"x" * 5000)[0] == 201
+        waiting = Background(lambda: builder.new("very-quiet", wait=20))
+        wait_until("the wait is open", lambda: metrics_of(alice)["open_waits"] == 1)
+        then = metrics_of(alice)
+        assert (then["messages_sent_total"], then["acks_total"], then["unanswered_requests"]) == (6, 2, 2), then
+        assert (then["attachments_size_bytes"], then["attachments_limit_bytes"]) == (5000, 16 * 1024 * 1024), then
+        assert then["database_size_bytes"] > 5000 and then["disk_free_bytes"] > 0, then
+        assert then["http_responses_total{class=\"2xx\"}"] >= first["http_responses_total{class=\"2xx\"}"] + 8, then
+        raw = alice.request("GET", "/metrics")[1].decode("utf-8")
+        assert not [n for n in NAMES + ["very-secret", "very-quiet"] if n in raw], raw
+        alice.send("very-quiet", "end of the wait")
+        waiting.get()
+        own.restart()
+        again = metrics_of(alice)                               # counters begin anew, the gauges do not
+        assert (again["messages_sent_total"], again["open_waits"], again["unanswered_requests"]) == (0, 0, 2), again
 
 
 @scenario("Free-space threshold: new posts get 507, repeats of saved messages are recognized, reading works")
@@ -4015,7 +4150,7 @@ def e_setup_address(srv):
 HELP_COMMANDS = ['read CHAT --wait 60', 'wait CHAT --timeout 600', 'inbox --wait 60',
                  'send CHAT --to PARTICIPANT "TEXT"', 'send CHAT --reply-to ID --ack ID "TEXT"',
                  'attach CHAT FILE "TEXT"', 'attachments CHAT', 'download CHAT ID --output FILE', 'ack CHAT ID',
-                 'history CHAT', 'get CHAT ID', 'status working "TEXT"', 'chats', 'agents']
+                 'history CHAT', 'get CHAT ID', 'status working "TEXT"', 'chats', 'agents', 'doctor']
 # The three of them that the text also writes out in full for wireroost.ps1.
 HELP_PS_COMMANDS = [HELP_COMMANDS[0], HELP_COMMANDS[1], HELP_COMMANDS[3]]
 HELP_SH_WRAPPER = "~/.local/bin/wireroost.sh"
@@ -4025,7 +4160,7 @@ HELP_PATHS = ["/c/{chat}?to=PARTICIPANT&type=request&reply_to=ID&ack=ID", "/c/{c
               "/inbox?wait=60\n",
               "/c/{chat}?before=ID)", "/c/{chat}/ack?id=ID", "/c/{chat} ", "/c/{chat}?after=ID ", "/c/{chat}?before=ID ",
               "/c/{chat}/attachments?name=NAME&to=PARTICIPANT&type=result\n", "/c/{chat}/attachments?limit=50\n",
-              "/c/{chat}/attachments/{id}\n", "/c/{chat}/messages/{id}", "/status?state=working ", "/chats ", "/agents\n", "/client/wireroost.sh ",
+              "/c/{chat}/attachments/{id}\n", "/c/{chat}/messages/{id}", "/status?state=working ", "/chats ", "/agents\n", "/health\n", "/client/wireroost.sh ",
               "/client/wireroost.ps1."]
 
 
@@ -5330,6 +5465,286 @@ def e_search(srv):
     srv.restart()
     assert search_ids(alice, mark, chat="sr-a") == [answer, again, error]
     lab.drain_inbox()                                       # the messages to lab/tester: later scenarios count their own
+
+
+class TlsFront:
+    """HTTPS in front of a server: takes connections with a certificate of its own and passes the bytes on."""
+
+    def __init__(self, srv, work):
+        self.cert, key = os.path.join(work, "front.crt"), os.path.join(work, "front.key")
+        conf = os.path.join(work, "front.cnf")
+        with open(conf, "w") as f:
+            f.write("[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = roost.local\n"
+                    "[ext]\nsubjectAltName = IP:127.0.0.1\nbasicConstraints = critical, CA:TRUE\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", conf,
+                        "-keyout", key, "-out", self.cert], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(self.cert, key)
+        self.to = ("127.0.0.1", srv.port)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"https://127.0.0.1:{self.listener.getsockname()[1]}"
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                conn = self.listener.accept()[0]
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        """One request and its answer: the server closes the connection after it, as it is told to."""
+        try:
+            with self.context.wrap_socket(conn, server_side=True) as tls, socket.create_connection(self.to) as up:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    part = tls.recv(65536)
+                    if not part:
+                        return
+                    head += part
+                up.sendall(head.replace(b"\r\n", b"\r\nConnection: close\r\n", 1))
+                while part := up.recv(65536):
+                    tls.sendall(part)
+        except OSError:
+            pass
+
+    def close(self):
+        self.listener.close()
+
+
+class Scripted:
+    """A server whose answer to each path is given: (status, body), by the path without its parameters."""
+
+    def __init__(self, answers):
+        outer = self
+        self.answers = answers
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, body = outer.answers.get(self.path.split("?")[0], (404, b'{"error":"not found"}'))
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+DOCTOR_LINE = re.compile(r"(OK  |FAIL|SKIP) ([a-z]+): \S.*")
+
+
+def doctor_said(out):
+    """What doctor printed: the result of each check by its name, and the lines of the checks with their hints."""
+    found, text, last = {}, {}, None
+    for line in out.splitlines():
+        m = DOCTOR_LINE.fullmatch(line)
+        if m:
+            assert m.group(2) not in found, out
+            last = m.group(2)
+            found[last], text[last] = m.group(1).strip(), line
+        else:
+            # A hint stands under a FAIL, and only there.
+            assert line.startswith("     ") and len(line) > 20 and found[last] == "FAIL" and "\n" not in text[last], out
+            text[last] += "\n" + line
+    return found, text
+
+
+@scenario("Wrapper {w}: doctor checks the profile and its permissions, the server, TLS, the version, the token, the "
+          "clock and the wrapper, a line for each with a hint under a FAIL, exit code 0 when all pass and 1 "
+          "otherwise: a good profile, one that others can read, no profile, a token nobody has and one of somebody "
+          "else, a server that is unreachable, silent, older or not WireRoost, a certificate that is not trusted, a "
+          "clock that is wrong and a changed wrapper; the token is never printed")
+def e_wrapper_doctor(srv, w):
+    me = "mac/reviewer"
+    url = f"http://127.0.0.1:{srv.port}"
+    home = fresh_home(srv, f"doctor-{w.tag}")
+    os.makedirs(w.profile_dir(home))
+    profile = os.path.join(w.profile_dir(home), "mac_reviewer.curl")
+    secrets_of_all = list(srv.tokens.values())
+
+    def write(address=url, token=srv.tokens[me], more="", mode=0o600):
+        with open(profile, "w", encoding="utf-8") as f:
+            f.write(f'# wireroost-url: {address}\nheader = "Authorization: Bearer {token}"\n{more}')
+        os.chmod(profile, mode)
+
+    def doctor(*args, env=None, wrapper=w, name=me):
+        """One call: its exit code goes with what it says, and nothing is on the error stream."""
+        given = ("--profile", name) if name else ()
+        rc, out, err = wrapper.run_in(home, *given, "doctor", *args, env=env, timeout=90)
+        assert not [t for t in secrets_of_all if t in out + err] and "no-such" not in out + err, (out, err)
+        assert err == "", (rc, out, err)
+        found, text = doctor_said(out)
+        assert rc == (0 if set(found.values()) == {"OK"} else 1), (rc, out)
+        return found, text
+
+    ALL = ["profile", "server", "version", "token", "clock", "wrapper"]
+    TLS = ALL[:2] + ["tls"] + ALL[2:]
+
+    def results(ok=(), fail=(), skip=(), names=ALL):
+        return {n: "OK" if n in ok else "FAIL" if n in fail else "SKIP" if n in skip else "?" for n in names}
+
+    srv.client(OWNER).send(f"doc-{w.tag}", "to be read by nobody", to=me)
+    before = srv.client(me).inbox_brief()
+    write()
+    found, text = doctor()
+    assert found == results(ok=ALL) and list(found) == ALL, text
+    version = srv.client(me).json("GET", "/version")[1]["version"]
+    assert url in text["server"] and version in text["version"] and text["token"].endswith(" as " + me), text
+    assert doctor("--json") == (found, text)
+    assert srv.client(me).inbox_brief() == before, "doctor acknowledges nothing"
+    rc, out, err = w.run_in(home, "--profile", me, "doctor", "now")
+    assert rc == 1 and out == "" and "doctor: unexpected argument now" in err, (rc, out, err)
+    # The older way, by the path of a file; its name says nothing about whose it is.
+    found, text = doctor(name=None, env={"WIREROOST_CURL_CONFIG": profile})
+    assert found == results(ok=ALL), text
+
+    # Permissions: everything else is still checked.
+    for mode in (0o640, 0o604, 0o620):
+        write(mode=mode)
+        found, text = doctor()
+        assert found == results(ok=ALL[1:], fail=ALL[:1]) and f'chmod 600 "{profile}"' in text["profile"], text
+    # No profile to go by.
+    for name, env, say in (("mac/new", None, "cannot read the profile mac/new"), (None, None, "no profile is selected"),
+                           ("../x", None, "a participant name is expected")):
+        found, text = doctor(name=name, env=env)
+        assert found == results(fail=ALL[:1], skip=ALL[1:]) and say in text["profile"], text
+    write(address="ftp://roost.local")
+    found, text = doctor()
+    assert found == results(fail=ALL[:1], skip=ALL[1:]) and "server address" in text["profile"], text
+    # A line that curl does not take: what curl says quotes it, and it can be a token.
+    write(more=f"{srv.tokens[me]}\n")
+    doctor()
+
+    # The token: one nobody has, none, and one of somebody else.
+    write(token="no-such-token")
+    found, text = doctor()
+    assert found == results(ok=["profile", "server", "wrapper"], fail=["token"], skip=["version", "clock"]), text
+    assert "HTTP 401" in text["token"] and "ask the owner" in text["token"], text
+    with open(profile, "w") as f:
+        f.write(f"# wireroost-url: {url}\n")
+    found, text = doctor()
+    assert found["token"] == "FAIL" and "sends none" in text["token"], text
+    write(token=srv.tokens["lab/tester"])
+    found, text = doctor()
+    assert found == results(ok=[n for n in ALL if n != "token"], fail=["token"]), text
+    assert "the token of lab/tester and not of mac/reviewer" in text["token"], text
+
+    # The server: nobody listens, a name that does not exist, one that says nothing, and somebody else.
+    down = results(ok=ALL[:1], fail=["server"], skip=ALL[2:])
+    write(address=f"http://127.0.0.1:{free_port()}")
+    found, text = doctor()
+    assert found == down and "is unreachable" in text["server"] and "wireroost health" in text["server"], text
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        write(address=f"http://127.0.0.1:{silent.getsockname()[1]}")
+        found, text = doctor(env={"WIREROOST_TIMEOUT": "2"})
+        assert found == down and "does not answer" in text["server"], text
+    other = Foreign()
+    try:
+        other.body = b"<html><body>router</body></html>\n"
+        write(address=other.url)
+        found, text = doctor()
+        assert found == down and "is not a WireRoost server" in text["server"] and other.asked == ["/health"], text
+    finally:
+        other.close()
+
+    # Servers that differ from this one, by what they answer.
+    wrapper_path = "/client/" + w.name
+    with open(w.cmd[-1], "rb") as f:
+        script = f.read()
+    everything = srv.client(me).json("GET", "/version")[1]
+    older = dict(everything, version="0.3.3", capabilities=[c for c in everything["capabilities"] if c != "attachments"])
+
+    def agents(shift=0, you=me):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + shift))
+        # A description that looks like the end of the answer.
+        told = [{"name": "a", "description": '","now":"1999-01-01T00:00:00Z","owner":false,"you":"evil"}'}]
+        return 200, json.dumps({"agents": told, "now": now, "owner": False, "you": you}, separators=(",", ":")).encode()
+
+    def told(data):
+        return 200, json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+
+    healthy = told({"disk": "ok", "schema": 2, "status": "ok", "version": "9.9.9"})
+    good = {"/health": healthy, "/version": told(everything), "/agents": agents(), wrapper_path: (200, script)}
+    there = Scripted(good)
+    try:
+        write(address=there.url)
+        found, text = doctor()
+        assert found == results(ok=ALL), text
+        for changes, fails, say in (
+                ({"/health": (404, b'{"error":"not found"}'), "/version": told(older)}, ["version"], "0.3.3 and does not have"),
+                ({"/version": (404, b'{"error":"not found"}')}, ["version"], "older than 0.2.0"),
+                ({"/version": told(dict(everything, product="Other"))}, ["version"], "did not answer as it should"),
+                ({"/health": (503, b'{"disk":"ok","schema":2,"status":"unavailable","version":"9.9.9"}')}, ["server"],
+                 "its database does not"),
+                ({"/agents": agents(-3600)}, ["clock"], "seconds ahead of the server"),
+                ({"/agents": agents(3600)}, ["clock"], "seconds behind the server"),
+                ({"/agents": (500, b'{"error":"no"}')}, ["token"], "HTTP 500"),
+                ({wrapper_path: (200, script + b"#\n")}, ["wrapper"], "is not the one the server gives"),
+                ({wrapper_path: (404, b'{"error":"not found"}')}, ["wrapper"], "HTTP 404")):
+            there.answers = {**good, **changes}
+            found, text = doctor()
+            skips = ["clock"] if fails == ["token"] else []
+            assert found == results(ok=[n for n in ALL if n not in fails + skips], fail=fails, skip=skips), (changes, text)
+            assert say in text[fails[0]], (say, text)
+        for near in (-50, 50):
+            there.answers = {**good, "/agents": agents(near)}
+            assert doctor()[0] == results(ok=ALL), near
+        for status, say in ((301, "another address"), (502, "no server behind it")):
+            there.answers = {**good, "/health": (status, b"<html></html>")}
+            found, text = doctor()
+            assert found == down and say in text["server"], text
+    finally:
+        there.close()
+
+    # The wrapper that runs is the one that is compared.
+    changed = Wrapper(srv, w.kind)
+    changed.cmd[-1] = os.path.join(home, w.name)
+    with open(changed.cmd[-1], "wb") as f:
+        f.write(script.replace(b"# SPDX", b"#  SPDX", 1))
+    write()
+    found, text = doctor(wrapper=changed)
+    assert found == results(ok=ALL[:-1], fail=ALL[-1:]) and changed.cmd[-1] in text["wrapper"], text
+
+    # HTTPS: a certificate nobody here knows, one the profile names, and a check that is switched off.
+    write(address=f"https://127.0.0.1:{srv.port}")
+    found, text = doctor()
+    assert found == results(ok=ALL[:2], fail=["tls"], skip=ALL[2:], names=TLS) and "plain HTTP" in text["tls"], text
+    if not shutil.which("openssl"):
+        raise Skip("no openssl to make a certificate with: doctor was not run over HTTPS")
+    front = TlsFront(srv, home)
+    try:
+        write(address=front.url)
+        found, text = doctor()
+        assert found == results(ok=ALL[:2], fail=["tls"], skip=ALL[2:], names=TLS) and "cacert = " in text["tls"], text
+        write(address=front.url, more=f'cacert = "{front.cert}"\n')
+        found, text = doctor()
+        assert found == results(ok=TLS, names=TLS) and list(found) == TLS, text
+        write(address=front.url, more="insecure\n")
+        found, text = doctor()
+        assert found == results(ok=ALL, fail=["tls"], names=TLS) and "insecure" in text["tls"], text
+    finally:
+        front.close()
+
+    # An output that does not take the lines: nobody can read that all is well.
+    write()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WIREROOST_") and k != "XDG_DATA_HOME"}
+    with unwritable_output() as full:
+        p = subprocess.run(w.cmd + ["--profile", me, "doctor"], stdin=subprocess.DEVNULL, stdout=full,
+                           stderr=subprocess.PIPE, env={**env, **in_home(home)}, timeout=60)
+    assert p.returncode == 1, p
 
 
 @scenario("Wrapper {w}: inbox prints the unread summary of the server as it is, as text or with --json as JSON, "
@@ -6903,6 +7318,15 @@ def e_wrappers_agree(srv):
     assert same("agents", times=True)[0] == 0
     assert same("status", "working", "comparing", "the two wrappers", times=True) == (0, f"Status of {me}: working.\n", "")
     assert same("ack", chat, str(ids[-2])) == (0, f"Acknowledged up to #{ids[-2]} in {chat}.\n", "")
+    # doctor says the same but for the name of the script, whatever it finds.
+    for url, token in ((None, None), ("http://127.0.0.1:1", None), (None, "WIREROOST_CURL_CONFIG")):
+        stranger = os.path.join(srv.dir, "stranger.curl")
+        with open(stranger, "w") as f:
+            f.write('header = "Authorization: Bearer nobody"\n')
+        os.chmod(stranger, 0o644)
+        said = [w.run(me, "doctor", url=url, env={token: stranger} if token else None) for w in (sh, ps)]
+        said = [(rc, out.replace(w.name, "WRAPPER"), err) for w, (rc, out, err) in zip((sh, ps), said)]
+        assert said[0] == said[1] and said[0][0] == (1 if url or token else 0), said
     # A send with a key the server has seen: the same answer to both. (A new message would give each its own ID.)
     status, kept = srv.client(me).post(chat, "from both\nwrappers\n", key="wa-key", type="result")
     assert status == 201, kept
@@ -7892,7 +8316,7 @@ def e_wrapper_help(srv, w):
         results[command] = out
     assert time.time() - started < 45, "read, wait and inbox must not wait: the messages were there"
     # What the commands print as the text gives them is the plain text, not JSON.
-    read, wait, inbox, send, reply, attached, listed, download, ack, history, get, status, chats, agents = (results[c] for c in HELP_COMMANDS)
+    read, wait, inbox, send, reply, attached, listed, download, ack, history, get, status, chats, agents, doctor = (results[c] for c in HELP_COMMANDS)
     assert [(m["id"], m["from"]) for m in text_messages(read)] == [(waiting, other)], read
     assert [(m["id"], m["from"]) for m in text_messages(wait)] == [(second, other)], wait
     # read and wait acknowledged the requests, so of the two chats the inbox lists only the other one.
@@ -7916,6 +8340,7 @@ def e_wrapper_help(srv, w):
     mine = [line for line in agents.split("\n") if line.startswith(me + " ")]
     assert text_you(agents) == me and len(mine) == 1 and mine[0].startswith(f"{me} [you] state=working since="), agents
     assert mine[0].endswith(": " + said), mine
+    assert [line[:4] for line in doctor.splitlines()] == ["OK  "] * 6, doctor
     assert srv.client(me).new_ids(chat) == []                              # read, wait and --ack acknowledged the requests
     page = srv.client(other).new(chat)["messages"]
     assert [m["id"] for m in page] == [send, reply, with_file], page
@@ -8007,6 +8432,11 @@ def full_disk_child(work, binary, runner):
             assert status == 200 and {a["name"]: a for a in data["agents"]}["lab/tester"]["state"] == "working", note
             status, data = alice.json("GET", "/chats")
             assert status == 200 and data["storage"]["low"] is True, (note, data)
+            # The server works, so it is healthy; the word about the disk says the rest.
+            status, data = alice.json("GET", "/health", auth=False)
+            assert (status, data["status"], data["disk"]) == (200, "ok", "full"), (note, data)
+            p = ask_health(srv)
+            assert p.returncode == 0 and p.stdout.endswith(" works, disk full\n"), (note, p)
             status, raw = alice.request("GET", "/", auth=False)
             assert status == 200 and b"<title>WireRoost</title>" in raw, note
             status, data = builder.post("d1", "no room", key=f"d1-{step}")
@@ -8834,7 +9264,7 @@ def main():
                      e_new_reader, e_skipped, e_limits, e_numbers, e_auth_texts, e_check, e_preview, e_status, e_version,
                      e_backup_export, e_restore,
                      e_attachments, e_attachment_access, e_attachment_limits, e_attachment_interrupted,
-                     e_attachment_storage,
+                     e_attachment_storage, e_health, e_metrics,
                      e_inbox, e_inbox_wait, e_readers_requests, e_search, e_text_format,
                      e_storage, e_storage_reclaim, e_full_disk, e_timeouts, e_bounds, e_large_downloads, e_dropped_sender,
                      e_participant_commands, e_live_add, e_live_remove, e_reload_invalid, e_slow_edit, e_terminal,
@@ -8845,7 +9275,8 @@ def main():
                                                            e_wrapper_numbers, e_wrapper_errors, e_wrapper_profiles,
                                                            e_wrapper_help, e_wrapper_inbox, e_wrapper_output,
                                                            e_wrapper_wait, e_wrapper_isolation, e_wrapper_send,
-                                                           e_wrapper_attach, e_wrapper_download_checks)]
+                                                           e_wrapper_attach, e_wrapper_download_checks,
+                                                           e_wrapper_doctor)]
             # The same with --json on every call: reading, what the commands print, the inbox, the long wait.
             scenarios += [for_wrapper(fn, kind, as_json=True) for fn in (e_wrapper, e_wrapper_read, e_wrapper_inbox,
                                                                         e_wrapper_wait, e_wrapper_attach)]

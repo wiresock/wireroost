@@ -16,7 +16,7 @@ python3 tests/acceptance.py target/release/wireroost --no-skip   # the same; a s
 ```
 
 `tests/acceptance.py` starts the server on a free port with a temporary configuration and goes
-through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 95
+through the 11 scenarios of section 7 of the original design (adjusted for the simplifications) and 99
 more checks: a new participant and the `skipped` field (requests addressed to a newcomer long
 before the tail come first, page by page, with the inbox in agreement; `start_at=end` passes
 over them; a participant who waited in an empty chat keeps that position across a server
@@ -43,7 +43,9 @@ of a chat the participant may not use; a file of exactly the largest size and on
 without a declared length; the total limit and that of one participant; uploads that hang and that are
 broken off; downloads that nobody reads; a chat deleted with its files, also during a download of one; a backup that has them; a
 database of schema version 1 upgraded and taken back with the statements of
-[Deployment](deployment.md#going-back-to-033); files removed for their age), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
+[Deployment](deployment.md#going-back-to-033); files removed for their age), `GET /health` and `wireroost health` (without a token, on a disk below
+the threshold, with a database that fails, a server that is down, silent or not WireRoost),
+`GET /metrics` (off by default, for an owner only, what each metric counts, no names in it), the inbox (`GET /inbox`: what counts as unread, the order, `to_me`,
 the preview, that it acknowledges nothing, bad parameters) and its wait (a message in a chat
 that exists and in one that does not, the caller's own messages, `to_me`, the time running out,
 a participant removed during the wait), who read a chat (`GET /c/{chat}/readers`: the order of
@@ -130,7 +132,11 @@ itself, which must go on. Two scenarios are about files: `attach`, `attachments`
 `download` does with an answer whose SHA-256 does not fit or is not there, on a machine that
 cannot compute one, when another program puts a file there while it is saved, when there are no
 hard links or no program that makes them, when it is killed in the middle of the file, and with
-names that would lead out of the directory.
+names that would lead out of the directory. One is about `doctor`: every check passing and failing,
+with a profile that others can read, a token nobody has and one of somebody else, servers that are
+unreachable, silent, older or not WireRoost (stand-ins answer for them), a clock that is wrong, a
+changed wrapper, and HTTPS with a certificate that is not known, one that the profile names and a
+check that is switched off (made with `openssl`; without it the scenario is marked `skip`).
 The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper
@@ -176,13 +182,14 @@ default such a run still exits with 0 when nothing failed. With `--no-skip`, or 
 `WIREROOST_REQUIRE_ALL=1` in the environment, a skipped scenario fails the run (exit code 1):
 use that wherever a green run has to mean that everything was checked. The tests do not run the wrapper or the setup command
 in Windows PowerShell 5.1 or on Windows at all: the Windows branch of the setup command
-(`curl.exe`, `icacls`, `%LOCALAPPDATA%`) is not covered by them. A build for another architecture can be run through an emulator:
+(`curl.exe`, `icacls`, `%LOCALAPPDATA%`) is not covered by them, and neither is the check of
+the profile's access list that `doctor` of `wireroost.ps1` makes there. A build for another architecture can be run through an emulator:
 `--runner qemu-aarch64`.
 
 The full-disk scenario works with a real file system: it mounts a 32 MiB tmpfs in a mount
 namespace of its own (`unshare` and `mount`), fills it up to 0, 16, 32 and 48 KiB of free space
 and starts the server with a ready database each time (reading, the inbox, the readers of a chat,
-the unanswered requests and the search work there); then it checks a start without a database
+the unanswered requests, the search and `GET /health` work there); then it checks a start without a database
 and without space, a start with `db_path` being a link to an unmounted and to a full disk, and
 the upgrade of the prototype 0.1.0 database with different amounts of space left, a database
 without the indexes of requests and replies started at 0 bytes free (it starts, answers, and
@@ -345,6 +352,6 @@ bash tests/container-smoke.sh --build   # builds the image with Docker Compose f
 
 `tests/container-smoke.sh` needs Docker with Docker Compose and a free port 8080. It creates an
 owner and a participant in a fresh volume with `deploy/docker-compose.yml`, starts the server,
-sends a message as the owner and reads it as the participant, restarts the container and checks
-that the message is still there. It removes its Compose project and volume when it ends. Without
+sends a message as the owner and reads it as the participant, waits until Docker calls the container
+healthy, restarts it and checks that the message is still there. It removes its Compose project and volume when it ends. Without
 `--build` it uses the image that is already built.
