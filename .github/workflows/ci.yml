@@ -98,6 +98,18 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The compiler leaves a process behind that reports to Microsoft. It holds the output of the
+      # step open, and the step then does not end for minutes after the last test.
+      - name: No telemetry of Visual C++
+        shell: pwsh
+        run: |
+          $keys = 'SOFTWARE\Microsoft\VSCommon\17.0\SQM',
+            'SOFTWARE\Wow6432Node\Microsoft\VSCommon\17.0\SQM',
+            'SOFTWARE\Policies\Microsoft\VisualStudio\SQM'
+          foreach ($key in $keys) {
+            New-Item -Path "HKLM:\$key" -Force | Out-Null
+            New-ItemProperty -Path "HKLM:\$key" -Name OptIn -Value 0 -PropertyType DWord -Force | Out-Null
+          }
       - run: cargo clippy -p wireroost-mcp --all-targets --locked -- -D warnings
       - run: cargo test -p wireroost-mcp --locked
 
