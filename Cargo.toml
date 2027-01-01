@@ -30,6 +30,11 @@ rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 
+# The commands at the root build and package this crate, the server, alone; `--workspace` or
+# `-p wireroost-mcp` adds the MCP bridge, which is a client with its own license.
+[workspace]
+members = ["wireroost-mcp"]
+
 [profile.release]
 opt-level = "s"
 lto = true
