@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,11 +79,7 @@ fn clients_of_both_kinds_are_served() {
 
     // Since the revision of July 2026 there is no handshake: a request says
     // itself what it speaks.
-    let meta = json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"}
-    });
+    let meta = modern();
     let mut new = Bridge::start(home.command(&["--profile=win/builder"]));
     let found = new.request("server/discover", json!({ "_meta": meta }));
     let versions = found["result"]["supportedVersions"].as_array();
@@ -340,6 +337,56 @@ fn cancelling_a_wait_ends_its_request() {
     stub.until_gone(2);
     assert_eq!((status.code(), errors.as_str()), (Some(0), ""));
     assert!(begun.elapsed() < Duration::from_secs(20));
+
+    // A client without a handshake cancels the same way.
+    let mut new = Bridge::start(home.command(&["--profile", "win/builder"]));
+    let wait = new.ask(
+        "tools/call",
+        json!({"name": "inbox", "arguments": {"wait": 50}, "_meta": modern()}),
+    );
+    stub.until_seen(5);
+    new.cancel(wait);
+    stub.until_gone(3);
+    assert_eq!(new.answer_within(wait, Duration::from_millis(300)), None);
+}
+
+#[test]
+fn a_message_that_never_left_is_not_called_unknown() {
+    // Answers once, the question for the version, and is gone.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (home, token) = (Home::new(), new_token());
+    let address = listener.local_addr().unwrap();
+    home.profile("alice", &format!("http://{address}"), &token);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]);
+        let Act::Answer(_, _, body) = version() else {
+            unreachable!()
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let mut bridge = home.bridge("alice");
+    server.join().unwrap();
+    let reply = bridge.tool("send", json!({"chat": "lab", "text": "Done."}));
+    assert!(
+        reply.err().contains("The message was not sent"),
+        "{reply:?}"
+    );
+}
+
+/// What a request carries since there is no handshake.
+fn modern() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"}
+    })
 }
 
 #[test]
@@ -401,10 +448,7 @@ fn a_client_gets_the_reason_why_there_is_no_bridge() {
 
     // The same for a client without a handshake, and --check says it as well.
     let mut new = start(&["--profile", "bob"]);
-    let meta = json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {}
-    });
+    let meta = modern();
     for method in ["server/discover", "tools/list"] {
         let answer = new.request(method, json!({ "_meta": meta }));
         let message = answer["error"]["message"].as_str().unwrap();

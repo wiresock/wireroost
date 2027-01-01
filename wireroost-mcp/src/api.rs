@@ -318,7 +318,7 @@ impl Api {
             limit: self.long,
             ..self.get(path)
         };
-        let result = self.try_send(call).await;
+        let (result, reached) = self.try_send(call).await;
         // A key stays when the message may be there, and goes when the server
         // has said that it is not.
         let outcome = match &result {
@@ -341,6 +341,11 @@ impl Api {
             Ok(answer) if outcome.is_some() => Err(refusal(&answer)),
             other => {
                 let error = other.map_or_else(|e| e.to_string(), |answer| refusal(&answer));
+                if !reached {
+                    return Err(format!(
+                        "{error}. The message was not sent: call the tool again later"
+                    ));
+                }
                 Err(format!(
                     "{error}. It is not known whether the message was stored. Call the tool again with the same arguments: it repeats the message under the same key, and the server stores it once"
                 ))
@@ -349,10 +354,12 @@ impl Api {
     }
 
     /// Tries a send again when the server was not reached or is busy, always
-    /// with the same key and within the time of one call.
-    async fn try_send(&self, call: Call) -> Result<Answer, Failure> {
+    /// with the same key and within the time of one call. Also tells whether
+    /// the server may have seen any of the tries.
+    async fn try_send(&self, call: Call) -> (Result<Answer, Failure>, bool) {
         let end = Instant::now() + call.limit;
         let mut tried = 0;
+        let mut reached = false;
         loop {
             let limit = end.saturating_duration_since(Instant::now());
             let result = self
@@ -363,12 +370,13 @@ impl Api {
                 })
                 .await;
             tried += 1;
+            reached |= !matches!(result, Err(Failure::NotSent(_)));
             let again = match &result {
                 Ok(answer) => matches!(answer.status.as_u16(), 502..=504),
                 Err(_) => true,
             };
             if !again || tried == TRIES || Instant::now() + PAUSE >= end {
-                return result;
+                return (result, reached);
             }
             sleep(PAUSE).await;
         }
