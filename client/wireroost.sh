@@ -106,6 +106,13 @@ Usage: wireroost.sh [--profile NAME] [--json] COMMAND [arguments]
                              with --raw its text byte for byte instead
   status STATE [TEXT]        working, waiting, idle or blocked
   chats | agents | help      lists and the server help text
+  doctor                     check this machine: the profile and who can read
+                             it, the server, TLS when the address is https,
+                             the version, the token, the clock and whether
+                             this wrapper is the one the server gives. A line
+                             for each: OK, FAIL with a hint under it, or SKIP
+                             when an earlier FAIL leaves nothing to check.
+                             Exit code 0 when all pass, 1 otherwise
   COMMAND --help             this text (-h too), in the first place after
                              COMMAND or after CHAT, and among the flags of
                              send and attach
@@ -129,8 +136,8 @@ the server, is message text.
            any place among its arguments. Two places are not its own: what
            follows a flag that takes a value is that value (--key --json is
            the key --json), and what follows STATE is the text of status.
-           help and download print the same either way, and get --raw does
-           not take it.
+           help, download and doctor print the same either way, and
+           get --raw does not take it.
            To send the text --json itself, put -- before it or use - or
            --file.
 
@@ -163,15 +170,30 @@ the message names the key to repeat it with, and the server stores a
 repeat with the same key once.
 
 Exit codes: 0 - success; 1 - usage error, the server is unreachable, no
-response was received in time, or a downloaded file was not saved; 2 - the
-server answered with an error, or a numeric argument is not a number or is out
-of range; 3 - messages were returned but could not be acknowledged (they will
-come again); 4 - the answer could not be written to the output; a page of read
-or wait is then not acknowledged and will come again.
+response was received in time, a downloaded file was not saved, or a check of
+doctor failed; 2 - the server answered with an error, or a numeric argument is
+not a number or is out of range; 3 - messages were returned but could not be
+acknowledged (they will come again); 4 - the answer could not be written to the
+output; a page of read or wait is then not acknowledged and will come again.
 EOF
 }
 
-die() { echo "wireroost: $*" >&2; exit 1; }
+# What is going on when a call cannot go on: empty, or profile while doctor
+# looks for the profile and the address. What is wrong there is an answer of
+# doctor and not an error; without them there is nothing more to check.
+step=''
+die() {
+  if [ "$step" = profile ]; then
+    echo "FAIL profile: $*"
+    local check
+    for check in server version token clock wrapper; do
+      echo "SKIP $check: needs a profile"
+    done
+    exit 1
+  fi
+  echo "wireroost: $*" >&2
+  exit 1
+}
 
 # valid_name NAME — a participant name: one or two parts of 1-64 characters
 # [a-z0-9-] with a / between them. Nothing else gets into a file name.
@@ -237,7 +259,7 @@ esac
 # flag in any place among their arguments, and so is --raw of get.
 raw=0
 case "$cmd" in
-  help|chats|agents|ack|get)
+  help|chats|agents|ack|get|doctor)
     for arg; do
       shift
       if [ "$arg" = --json ]; then json=1
@@ -246,6 +268,10 @@ case "$cmd" in
       fi
     done ;;
 esac
+if [ "$cmd" = doctor ]; then
+  [ $# -eq 0 ] || die "doctor: unexpected argument $1"
+  step=profile
+fi
 
 if [ "$have_profile" -eq 1 ]; then
   valid_name "$profile" || die "$profile_from: a participant name is expected, such as win/builder: 1-64 characters [a-z0-9-], at most one /"
@@ -344,6 +370,7 @@ fi
 while :; do
   case "$base" in */) base=${base%/} ;; *) break ;; esac
 done
+step=''
 
 tmp=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
 # What curl says about a request when it is done: the status and the times.
@@ -354,7 +381,9 @@ hdr=''
 body=''
 # A downloaded file until it is whole, next to where it goes.
 part=''
-trap 'rm -f "$tmp" ${meta:+"$meta"} ${hdr:+"$hdr"} ${body:+"$body"} ${part:+"$part"}' EXIT
+# Where curl writes its messages when they are not for the error stream.
+curl_log=''
+trap 'rm -f "$tmp" ${meta:+"$meta"} ${hdr:+"$hdr"} ${body:+"$body"} ${part:+"$part"} ${curl_log:+"$curl_log"}' EXIT
 meta=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
 
 # stop NUMBER — the wrapper was told to end by signal NUMBER. Its curl ends
@@ -381,6 +410,7 @@ trap 'stop 15' TERM
 # "server unreachable"; any other curl failure is named for what it is.
 # $unsent is 1 when curl gave up before sending anything. $took is how long
 # the request lasted, in seconds with a fraction, as curl measured it.
+# $curl_code, $http_code and $connected are what curl said for itself.
 #
 # Every request has a time limit: a server that takes the connection and then
 # says nothing must not hold the caller for good. The connection has to be
@@ -394,7 +424,7 @@ time_limit=60
 call() {
   local method=$1 path=$2 out rc code connects
   shift 2
-  unsent=0
+  unsent=0; curl_code=''; http_code=''; connected=''
   # curl runs in the background and the shell waits for it. While the shell
   # waits for a command in the foreground, a signal that ends the wrapper is
   # not handled until that command is done, and a wait for messages can last
@@ -408,9 +438,9 @@ call() {
   # the message of the shell about a closed one goes to the null device: with
   # the error stream closed instead, bash 3.2 of macOS prints it later.
   if { true 3<&0; } 2>/dev/null; then
-    curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" <&0 >"$meta" &
+    curl ${curl_log:+--stderr "$curl_log"} -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" <&0 >"$meta" &
   else
-    curl -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" </dev/null >"$meta" &
+    curl ${curl_log:+--stderr "$curl_log"} -sS --config "$cfg" --connect-timeout "$connect_limit" --max-time "$time_limit" -X "$method" -o "$tmp" -w '%{http_code} %{time_total} %{num_connects}' "$@" "$base$path" </dev/null >"$meta" &
   fi
   child=$!
   wait "$child"
@@ -420,6 +450,7 @@ call() {
   code=${out%% *}
   connects=${out##* }
   took=${out#* }; took=${took%% *}
+  curl_code=$rc; http_code=$code; connected=$connects
   if [ "$rc" -ne 0 ]; then
     case "$rc" in
       5|6|7)
@@ -638,6 +669,22 @@ sha256_of() {
   elif command -v openssl >/dev/null 2>&1; then actual=$(openssl dgst -sha256 < "$1"); actual=${actual##* }
   fi
   actual=${actual%% *}
+}
+# epoch_of TIME — a time as the server writes it (2027-01-31T08:15:00Z) in
+# seconds since 1970, in $epoch; empty when it is not such a time. date reads
+# a time in one way on Linux and in another on macOS.
+epoch_of() {
+  local LC_ALL=C t=$1 y m d
+  epoch=''
+  case "$t" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+    *) return 0 ;;
+  esac
+  y=$((10#${t:0:4})); m=$((10#${t:5:2})); d=$((10#${t:8:2}))
+  # The year begins in March here, so that the leap day is its last day.
+  if [ "$m" -gt 2 ]; then m=$((m - 3)); else m=$((m + 9)); y=$((y - 1)); fi
+  d=$((365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 719469))
+  epoch=$((d * 86400 + 10#${t:11:2} * 3600 + 10#${t:14:2} * 60 + 10#${t:17:2}))
 }
 
 case "$cmd" in
@@ -1082,6 +1129,202 @@ case "$cmd" in
     call POST "/status?state=$state$fmt_more" \
       -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- < <(printf '%s' "$*") || exit $?
     show
+    ;;
+
+  # doctor — what an agent's machine needs to work with the server, one check
+  # after another. Nothing of the token is printed: what curl says about a
+  # profile it does not like can quote a line of it, so its messages go to a
+  # file, and only the last one about the connection is taken from there.
+  doctor)
+    failed=0
+    # Each of these prints the line of one check.
+    pass() { echo "OK   $1: $2" || failed=1; }
+    fail() { failed=1; echo "FAIL $1: $2"; echo "     $3"; }
+    # skip WHY CHECK...
+    skip() {
+      local why=$1 check; shift
+      for check; do echo "SKIP $check: $why"; done
+    }
+    # ask PATH — one request. Its messages are not printed: the line of the
+    # check says what is wrong. $verified is 0 when curl has checked the
+    # certificate of the server and found it good.
+    ask() {
+      call GET "$1" -w '%{http_code} %{ssl_verify_result} %{num_connects}' 2>/dev/null
+      verified=$took
+    }
+    # said — the error message of curl, without what may not be printed.
+    said() {
+      sed -n 's/^curl: ([0-9]*) //p' "$curl_log" | tail -n 1 | LC_ALL=C tr -cd '[:print:]'
+    }
+    # odd CHECK — the answer, or its absence, is not one of those expected.
+    odd() {
+      local what="HTTP $http_code"
+      [ "$curl_code" = 0 ] || what="no answer, curl code $curl_code"
+      fail "$1" "the server did not answer as it should ($what)" \
+        "Run doctor again. If it stays so, whoever runs the server finds more in its log."
+    }
+    # field NAME — a word of the JSON answer. In a text of somebody the quotes
+    # are escaped, so it does not look like a field.
+    field() { sed -n 's/.*[{,]"'"$1"'":"\([A-Za-z0-9.+/:-]*\)".*/\1/p' "$tmp"; }
+    curl_log=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
+    setup="run the setup command that wireroost add printed for this participant again"
+
+    if [ "$regular" -eq 0 ]; then
+      fail profile "$cfg is not a regular file, and what is read from it is gone after one request" \
+        "Put the profile into a file that only you can read."
+      skip "needs a profile that can be read again" server version token clock wrapper
+      exit 1
+    fi
+    mode=$(ls -ldL -- "$cfg" 2>/dev/null); mode=${mode%% *}
+    case "$mode" in
+      ????------*) pass profile "$cfg, which only its owner can read" ;;
+      *)
+        fail profile "other users of this machine may read or change $cfg, and the token is in it ($mode)" \
+          "Close it: chmod 600 \"$cfg\". If somebody may have read it, ask the owner of the server for a new token." ;;
+    esac
+
+    tls=''
+    case "$base" in [Hh][Tt][Tt][Pp][Ss]://*) tls=tls ;; esac
+    ask /health
+    reached=0
+    case "$curl_code" in
+      0)
+        line=''; IFS= read -r line < "$tmp" || :
+        case "$http_code $line" in
+          '200 {'*'"status":"ok"'*)
+            reached=1; pass server "$base works, disk $(field disk)" ;;
+          '503 {'*'"status":"unavailable"'*)
+            reached=1
+            fail server "$base answers, but its database does not (HTTP 503)" \
+              "Whoever runs the server finds the reason in its log." ;;
+          200*)
+            fail server "what answers at $base is not a WireRoost server" \
+              "Check the address in the profile, the port too, or $setup." ;;
+          3*)
+            fail server "$base sends the caller to another address (HTTP $http_code)" \
+              "Put the address it leads to into the profile; often that is the same one with https://." ;;
+          5*)
+            fail server "what answers at $base has no server behind it (HTTP $http_code)" \
+              "Check that the server runs: wireroost health on its machine. The answer comes from a proxy in front of it." ;;
+          # A server from before GET /health.
+          *) reached=1; pass server "$base answers" ;;
+        esac ;;
+      5|6)
+        fail server "the name in $base is not known here: $(said)" \
+          "Check the address in the profile, or use the IP address of the server." ;;
+      7|28)
+        if [ "$curl_code" = 28 ] && [ "${connected:-0}" != 0 ]; then
+          fail server "$base takes the connection and does not answer" \
+            "Check the address, the port too, and on the machine of the server: wireroost health."
+        else
+          fail server "$base is unreachable: $(said)" \
+            "Check the address, that the server runs (wireroost health on its machine) and that no firewall is in between."
+        fi ;;
+      1|2|3|4|26)
+        fail server "curl does not take the address or a line of the profile, so nothing was sent (curl code $curl_code)" \
+          "Look at $base and at the lines of the profile, or $setup." ;;
+      35|51|53|54|58|59|60|66|77|80|82|83|90|91)
+        pass server "$base takes connections"
+        hint="Install the root certificate of the server's certificate authority on this machine, or name it in the profile: cacert = \"/path/to/root.crt\". A clock that is wrong has the same effect."
+        [ "$curl_code" != 35 ] ||
+          hint="Check that HTTPS is what is spoken at this address: the server itself speaks plain HTTP, and HTTPS comes from a proxy in front of it."
+        fail tls "no secure connection: $(said)" "$hint"
+        tls='' ;;
+      *)
+        fail server "the connection to $base broke: $(said)" \
+          "Check the address, and what is between this machine and the server." ;;
+    esac
+    if [ "$reached" -eq 0 ]; then
+      skip "needs a connection to the server" $tls version token clock wrapper
+      exit 1
+    fi
+    if [ -n "$tls" ]; then
+      if [ "$verified" = 0 ]; then
+        pass tls "the certificate of the server is accepted"
+      else
+        fail tls "the certificate of the server is not checked: the profile switches that off" \
+          "Take the line insecure out of the profile and name the root certificate there: cacert = \"/path/to/root.crt\"."
+      fi
+    fi
+
+    ask /version
+    case "$curl_code $http_code" in
+      '0 200')
+        version=$(field version)
+        # What the commands of this wrapper ask for, by the names that the
+        # server lists.
+        missing=''
+        for need in agents attachments chats help history inbox read-new send status text-format; do
+          grep -q "\"capabilities\":\[[^]]*\"$need\"" "$tmp" || missing="$missing $need"
+        done
+        if [ "$(field product)" != WireRoost ] || [ -z "$version" ]; then odd version
+        elif [ -n "$missing" ]; then
+          fail version "the server is $version and does not have what this wrapper asks for:$missing" \
+            "Update the server, or install the wrapper that it serves: $setup."
+        else pass version "the server is $version and has all that this wrapper asks for"
+        fi ;;
+      '0 401') skip "the server tells its version only with a token it knows" version ;;
+      '0 404')
+        fail version "the server does not tell its version: it is older than 0.2.0" \
+          "Update the server." ;;
+      *) odd version ;;
+    esac
+
+    began=$(date +%s)
+    ask /agents
+    ended=$(date +%s)
+    now=''
+    case "$curl_code $http_code" in
+      '0 200')
+        now=$(field now); you=$(field you)
+        if [ -z "$now" ] || [ -z "$you" ]; then odd token
+        elif [ "$have_profile" -eq 1 ] && [ "$you" != "$profile" ]; then
+          fail token "the server takes it, but it is the token of $you and not of $profile" \
+            "Two profiles were mixed up: $setup."
+        else pass token "the server knows it as $you"
+        fi ;;
+      '0 401')
+        if grep -q 'missing header' "$tmp"; then
+          fail token "the profile sends none (HTTP 401)" \
+            "It has no line header = \"Authorization: Bearer ...\" in the right form: $setup."
+        else
+          fail token "the server does not know it (HTTP 401)" \
+            "The participant was removed or has a new token: ask the owner of the server, and run the new setup command."
+        fi ;;
+      *) odd token ;;
+    esac
+
+    # Apart by less than the request took, or by a second, is not apart: the
+    # server gives whole seconds.
+    epoch_of "$now"
+    if [ -z "$epoch" ]; then
+      skip "needs the time of the server, which comes with an accepted token" clock
+    else
+      apart=0; way=''
+      if [ "$epoch" -gt "$ended" ]; then apart=$((epoch - ended)); way='behind'
+      elif [ "$epoch" -lt "$began" ]; then apart=$((began - epoch)); way='ahead of'
+      fi
+      if [ "$apart" -le 60 ]; then pass clock "within a minute of the server"
+      else
+        fail clock "this machine is $apart seconds $way the server" \
+          "Set both clocks by a time server (on Linux: timedatectl set-ntp true). Certificates are checked against the clock too."
+      fi
+    fi
+
+    own=${BASH_SOURCE[0]:-}
+    ask /client/wireroost.sh
+    if [ "$curl_code $http_code" != '0 200' ]; then odd wrapper
+    elif [ ! -f "$own" ] || [ ! -r "$own" ]; then
+      fail wrapper "this script was not started from a file, so there is nothing to compare" \
+        "Call the installed wrapper by its path."
+    # A letter at the end: the shell drops the line ends there.
+    elif [ "$(cat "$own"; echo x)" = "$(cat "$tmp"; echo x)" ]; then
+      pass wrapper "$own is the one the server gives"
+    else
+      fail wrapper "$own is not the one the server gives" \
+        "Replace it: curl -fsS -o \"$own\" $base/client/wireroost.sh, or $setup."
+    fi
+    exit "$failed"
     ;;
 
   *) usage; exit 1 ;;

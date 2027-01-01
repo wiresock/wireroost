@@ -113,6 +113,13 @@ Usage: wireroost.ps1 [--profile NAME] [--json] COMMAND [arguments]
                              with --raw its text byte for byte instead
   status STATE [TEXT]        working, waiting, idle or blocked
   chats | agents | help      lists and the server help text
+  doctor                     check this machine: the profile and who can read
+                             it, the server, TLS when the address is https,
+                             the version, the token, the clock and whether
+                             this wrapper is the one the server gives. A line
+                             for each: OK, FAIL with a hint under it, or SKIP
+                             when an earlier FAIL leaves nothing to check.
+                             Exit code 0 when all pass, 1 otherwise
   COMMAND --help             this text (-h too), in the first place after
                              COMMAND or after CHAT, and among the flags of
                              send and attach
@@ -136,8 +143,8 @@ the server, is message text.
            any place among its arguments. Two places are not its own: what
            follows a flag that takes a value is that value (--key --json is
            the key --json), and what follows STATE is the text of status.
-           help and download print the same either way, and get --raw does
-           not take it.
+           help, download and doctor print the same either way, and
+           get --raw does not take it.
            To send the text --json itself, put -- before it or use - or
            --file.
 
@@ -170,11 +177,11 @@ the message names the key to repeat it with, and the server stores a
 repeat with the same key once.
 
 Exit codes: 0 - success; 1 - usage error, the server is unreachable, no
-response was received in time, or a downloaded file was not saved; 2 - the
-server answered with an error, or a numeric argument is not a number or is out
-of range; 3 - messages were returned but could not be acknowledged (they will
-come again); 4 - the answer could not be written to the output; a page of read
-or wait is then not acknowledged and will come again.
+response was received in time, a downloaded file was not saved, or a check of
+doctor failed; 2 - the server answered with an error, or a numeric argument is
+not a number or is out of range; 3 - messages were returned but could not be
+acknowledged (they will come again); 4 - the answer could not be written to the
+output; a page of read or wait is then not acknowledged and will come again.
 '@
 }
 
@@ -186,7 +193,17 @@ function Exit-With([int]$code) {
     exit $code
 }
 
+# What is going on when a call cannot go on: empty, or profile while doctor
+# looks for the profile and the address. What is wrong there is an answer of
+# doctor and not an error; without them there is nothing more to check.
+$script:step = ''
 function Fail([string]$message) {
+    if ($script:step -ceq 'profile') {
+        $lines = @("FAIL profile: $message")
+        foreach ($check in @('server', 'version', 'token', 'clock', 'wrapper')) { $lines += "SKIP ${check}: needs a profile" }
+        [Console]::Out.Write(($lines -join "`n") + "`n")
+        Exit-With 1
+    }
     [Console]::Error.WriteLine("wireroost: $message")
     Exit-With 1
 }
@@ -353,13 +370,17 @@ if ($cmd -cin @('read', 'wait', 'send', 'attach', 'attachments', 'download', 'ac
 # These commands have neither flags with values nor free text: --json is the
 # flag in any place among their arguments, and so is --raw of get.
 $raw = $false
-if ($cmd -cin @('help', 'chats', 'agents', 'ack', 'get') -and $rest -ccontains '--json') {
+if ($cmd -cin @('help', 'chats', 'agents', 'ack', 'get', 'doctor') -and $rest -ccontains '--json') {
     $script:json = $true
     $rest = @($rest | Where-Object { $_ -cne '--json' })
 }
 if ($cmd -ceq 'get' -and $rest -ccontains '--raw') {
     $raw = $true
     $rest = @($rest | Where-Object { $_ -cne '--raw' })
+}
+if ($cmd -ceq 'doctor') {
+    if ($rest.Count -gt 0) { Fail "doctor: unexpected argument $($rest[0])" }
+    $script:step = 'profile'
 }
 
 if ($haveProfile) {
@@ -453,6 +474,7 @@ if (-not $base) {
 }
 $text = $null
 $base = $base.TrimEnd('/')
+$script:step = ''
 
 # In Windows PowerShell the name curl is taken by an alias; what is needed is curl.exe.
 $curl = 'curl'
@@ -472,7 +494,11 @@ function Remove-Temp {
 # connection failure is reported as "server unreachable"; any other curl
 # failure is named for what it is. $script:unsent is set when curl gave up
 # before sending anything. $script:took is how long the request lasted, in
-# seconds with a fraction, as curl measured it.
+# seconds with a fraction, as curl measured it. $script:curlCode,
+# $script:httpCode and $script:connected are what curl said for itself.
+#
+# With $script:curlLog set, the messages of curl go to that file and those of
+# this function nowhere.
 #
 # Every request has a time limit: a server that takes the connection and then
 # says nothing must not hold the caller for good. The connection has to be
@@ -482,8 +508,12 @@ function Remove-Temp {
 $script:unsent = $false
 $script:took = ''
 $script:timeLimit = '60'
+$script:curlLog = ''
 function Invoke-Call([string]$method, [string]$path, [string[]]$extra) {
-    $curlArgs = @('-sS', '--config', $cfgPath, '--connect-timeout', '15', '--max-time', $script:timeLimit,
+    $curlArgs = @()
+    # Before the profile, about which curl may have something to say too.
+    if ($script:curlLog) { $curlArgs += @('--stderr', $script:curlLog) }
+    $curlArgs += @('-sS', '--config', $cfgPath, '--connect-timeout', '15', '--max-time', $script:timeLimit,
         '-X', $method, '-o', $tmpOut, '-w', '%{http_code} %{time_total} %{num_connects}')
     if ($extra) { $curlArgs += $extra }
     $curlArgs += "$base$path"
@@ -496,6 +526,7 @@ function Invoke-Call([string]$method, [string]$path, [string[]]$extra) {
     if ($parts.Count -gt 1) { $connects = $parts[$parts.Count - 1] }
     $script:took = ''
     if ($parts.Count -gt 2) { $script:took = $parts[1] }
+    $script:curlCode = [int]$rc; $script:httpCode = $code; $script:connected = $connects
     if ($rc -ne 0) {
         if ($rc -in @(5, 6, 7)) {
             $msg = "server $base is unreachable"
@@ -524,10 +555,11 @@ function Invoke-Call([string]$method, [string]$path, [string[]]$extra) {
         } else {
             $msg = "curl failed (code $rc, its message is above); no server response was received"
         }
-        [Console]::Error.WriteLine("wireroost: $msg")
+        if (-not $script:curlLog) { [Console]::Error.WriteLine("wireroost: $msg") }
         return 1
     }
     if ("$code" -match '^2\d\d$') { return 0 }
+    if ($script:curlLog) { return 2 }
     [Console]::Error.WriteLine("wireroost: HTTP $code")
     [Console]::Error.WriteLine((Get-Body))
     return 2
@@ -587,6 +619,23 @@ function Write-Body([switch]$NoNewline) {
             $rawOut.Flush()
         } else {
             [Console]::Out.Write($body)
+            [Console]::Out.Flush()
+        }
+    } catch {
+        $script:writeFailed = $true
+    }
+}
+
+# Prints lines of this script, ended the way the server ends its lines.
+function Write-Lines([string[]]$lines) {
+    $text = ($lines -join "`n") + "`n"
+    try {
+        if ($null -ne $rawOut) {
+            $bytes = $utf8.GetBytes($text)
+            $rawOut.Write($bytes, 0, $bytes.Length)
+            $rawOut.Flush()
+        } else {
+            [Console]::Out.Write($text)
             [Console]::Out.Flush()
         }
     } catch {
@@ -822,6 +871,43 @@ function Get-Raw([int]$i) {
 function Join-Query([string[]]$parts) {
     if ($parts.Count -eq 0) { return '' }
     return '?' + ($parts -join '&')
+}
+
+# A time as the server writes it (2027-01-31T08:15:00Z), or the time now, in
+# seconds since 1970; $null for what is not such a time.
+function Get-Epoch([string]$time) {
+    $at = [DateTime]::UtcNow
+    if ($time -cne 'now') {
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        $style = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+        $at = [DateTime]::MinValue
+        if (-not [DateTime]::TryParseExact($time, 'yyyy-MM-ddTHH:mm:ssZ', $invariant, $style, [ref]$at)) { return $null }
+    }
+    $start = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    return [int64][Math]::Floor(($at - $start).TotalSeconds)
+}
+
+# Who besides the user of this process can read or change the profile: '' when
+# nobody can. On Windows the system and the administrators do not count, who can
+# open any file there; elsewhere it is what the mode of the file says.
+function Get-OtherReaders([string]$path) {
+    if ($env:OS -ne 'Windows_NT') {
+        $mode = "$(& ls -ldL -- $path)" -creplace '\s.*\z', ''
+        if ($mode -cmatch '\A.{4}------') { return '' }
+        return $mode
+    }
+    $file = New-Object System.IO.FileInfo($path)
+    # A method of the file in Windows PowerShell, a function beside it in PowerShell 7.
+    if ($file | Get-Member -Name GetAccessControl -MemberType Method) { $access = $file.GetAccessControl() }
+    else { $access = [System.IO.FileSystemAclExtensions]::GetAccessControl($file) }
+    $may = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+    $others = @()
+    foreach ($rule in $access.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $rule.IdentityReference.Value
+        if ($rule.AccessControlType -ne 'Allow' -or $may -ccontains $sid) { continue }
+        try { $others += $rule.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { $others += $sid }
+    }
+    return (@($others | Select-Object -Unique) -join ', ')
 }
 
 # The seconds a request that does not wait for messages may last:
@@ -1314,6 +1400,192 @@ switch -CaseSensitive ($cmd) {
         $rc = Invoke-Call 'POST' "/status$(Join-Query (@("state=$($rest[0])") + @(Get-Form)))" $extra
         if ($rc -ne 0) { Stop-With $rc }
         Show-Answer
+    }
+    # doctor: what an agent's machine needs to work with the server, one check
+    # after another, in the words of wireroost.sh. Nothing of the token is
+    # printed: what curl says about a profile it does not like can quote a line
+    # of it, so its messages go to a file, and only the last one about the
+    # connection is taken from there.
+    'doctor' {
+        $script:failed = $false
+        # Each of these prints the line of one check.
+        function Write-Pass([string]$check, [string]$text) { Write-Lines @("OK   ${check}: $text") }
+        function Write-Fail([string]$check, [string]$text, [string]$hint) {
+            $script:failed = $true
+            Write-Lines @("FAIL ${check}: $text", "     $hint")
+        }
+        function Write-Skip([string]$why, [string[]]$checks) {
+            foreach ($check in $checks) { Write-Lines @("SKIP ${check}: $why") }
+        }
+        function Stop-Doctor {
+            if ($script:failed -or $script:writeFailed) { Stop-With 1 }
+            Stop-With 0
+        }
+        # One request. Its messages are not printed: the line of the check says
+        # what is wrong. $script:took is then 0 when curl has checked the
+        # certificate of the server and found it good.
+        function Invoke-Ask([string]$path) {
+            $null = Invoke-Call 'GET' $path @('-w', '%{http_code} %{ssl_verify_result} %{num_connects}')
+            $script:answer = ''
+            if ($script:curlCode -eq 0) { $script:answer = Get-Body }
+            $script:got = "$($script:curlCode) $($script:httpCode)"
+        }
+        # The error message of curl, without what may not be printed.
+        function Get-Said {
+            $said = ''
+            foreach ($line in ([System.IO.File]::ReadAllText($script:curlLog, $utf8) -split "`n")) {
+                if ($line -cmatch '\Acurl: \([0-9]*\) (.*)') { $said = $Matches[1] -creplace '[^\x20-\x7E]', '' }
+            }
+            return $said
+        }
+        # The answer, or its absence, is not one of those expected.
+        function Write-Odd([string]$check) {
+            $what = "HTTP $($script:httpCode)"
+            if ($script:curlCode -ne 0) { $what = "no answer, curl code $($script:curlCode)" }
+            Write-Fail $check "the server did not answer as it should ($what)" 'Run doctor again. If it stays so, whoever runs the server finds more in its log.'
+        }
+        # A word of the JSON answer. In a text of somebody the quotes are escaped,
+        # so it does not look like a field.
+        function Get-Field([string]$name) {
+            if ($script:answer -cmatch ('(?s).*[{,]"' + $name + '":"([A-Za-z0-9.+/:-]*)"')) { return $Matches[1] }
+            return ''
+        }
+        $setup = 'run the setup command that wireroost add printed for this participant again'
+
+        if (-not $regular) {
+            Write-Fail 'profile' "$cfg is not a regular file, and what is read from it is gone after one request" 'Put the profile into a file that only you can read.'
+            Write-Skip 'needs a profile that can be read again' @('server', 'version', 'token', 'clock', 'wrapper')
+            Stop-Doctor
+        }
+        $close = "chmod 600 `"$cfg`""
+        if ($env:OS -eq 'Windows_NT') { $close = "icacls `"$cfg`" /inheritance:r /grant:r `"`${env:USERNAME}:F`"" }
+        try { $others = Get-OtherReaders $cfgPath } catch { $others = 'its permissions could not be read' }
+        if (-not $others) {
+            Write-Pass 'profile' "$cfg, which only its owner can read"
+        } else {
+            Write-Fail 'profile' "other users of this machine may read or change $cfg, and the token is in it ($others)" "Close it: $close. If somebody may have read it, ask the owner of the server for a new token."
+        }
+
+        $script:curlLog = $tmpIn
+        $tls = @()
+        if ($base -match '\Ahttps://') { $tls = @('tls') }
+        Invoke-Ask '/health'
+        $reached = $false
+        $code = $script:curlCode
+        if ($code -eq 0) {
+            $line = ($script:answer -split "`n")[0]
+            $http = $script:httpCode
+            if ($http -ceq '200' -and $line -cmatch '\A\{.*"status":"ok"') {
+                $reached = $true
+                Write-Pass 'server' "$base works, disk $(Get-Field 'disk')"
+            } elseif ($http -ceq '503' -and $line -cmatch '\A\{.*"status":"unavailable"') {
+                $reached = $true
+                Write-Fail 'server' "$base answers, but its database does not (HTTP 503)" 'Whoever runs the server finds the reason in its log.'
+            } elseif ($http -ceq '200') {
+                Write-Fail 'server' "what answers at $base is not a WireRoost server" "Check the address in the profile, the port too, or $setup."
+            } elseif ($http -cmatch '\A3') {
+                Write-Fail 'server' "$base sends the caller to another address (HTTP $http)" 'Put the address it leads to into the profile; often that is the same one with https://.'
+            } elseif ($http -cmatch '\A5') {
+                Write-Fail 'server' "what answers at $base has no server behind it (HTTP $http)" 'Check that the server runs: wireroost health on its machine. The answer comes from a proxy in front of it.'
+            } else {
+                # A server from before GET /health.
+                $reached = $true
+                Write-Pass 'server' "$base answers"
+            }
+        } elseif ($code -in @(5, 6)) {
+            Write-Fail 'server' "the name in $base is not known here: $(Get-Said)" 'Check the address in the profile, or use the IP address of the server.'
+        } elseif ($code -eq 28 -and $script:connected -cnotin @('', '0')) {
+            Write-Fail 'server' "$base takes the connection and does not answer" 'Check the address, the port too, and on the machine of the server: wireroost health.'
+        } elseif ($code -in @(7, 28)) {
+            Write-Fail 'server' "$base is unreachable: $(Get-Said)" 'Check the address, that the server runs (wireroost health on its machine) and that no firewall is in between.'
+        } elseif ($code -in @(1, 2, 3, 4, 26)) {
+            Write-Fail 'server' "curl does not take the address or a line of the profile, so nothing was sent (curl code $code)" "Look at $base and at the lines of the profile, or $setup."
+        } elseif ($code -in @(35, 51, 53, 54, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91)) {
+            Write-Pass 'server' "$base takes connections"
+            $hint = 'Install the root certificate of the server''s certificate authority on this machine, or name it in the profile: cacert = "/path/to/root.crt". A clock that is wrong has the same effect.'
+            if ($code -eq 35) { $hint = 'Check that HTTPS is what is spoken at this address: the server itself speaks plain HTTP, and HTTPS comes from a proxy in front of it.' }
+            Write-Fail 'tls' "no secure connection: $(Get-Said)" $hint
+            $tls = @()
+        } else {
+            Write-Fail 'server' "the connection to $base broke: $(Get-Said)" 'Check the address, and what is between this machine and the server.'
+        }
+        if (-not $reached) {
+            Write-Skip 'needs a connection to the server' ($tls + @('version', 'token', 'clock', 'wrapper'))
+            Stop-Doctor
+        }
+        if ($tls.Count -gt 0) {
+            if ($script:took -ceq '0') {
+                Write-Pass 'tls' 'the certificate of the server is accepted'
+            } else {
+                Write-Fail 'tls' 'the certificate of the server is not checked: the profile switches that off' 'Take the line insecure out of the profile and name the root certificate there: cacert = "/path/to/root.crt".'
+            }
+        }
+
+        Invoke-Ask '/version'
+        if ($script:got -ceq '0 200') {
+            $version = Get-Field 'version'
+            # What the commands of this wrapper ask for, by the names that the
+            # server lists.
+            $missing = ''
+            foreach ($need in @('agents', 'attachments', 'chats', 'help', 'history', 'inbox', 'read-new', 'send', 'status', 'text-format')) {
+                if ($script:answer -cnotmatch ('"capabilities":\[[^\]]*"' + $need + '"')) { $missing += " $need" }
+            }
+            if ((Get-Field 'product') -cne 'WireRoost' -or -not $version) { Write-Odd 'version' }
+            elseif ($missing) {
+                Write-Fail 'version' "the server is $version and does not have what this wrapper asks for:$missing" "Update the server, or install the wrapper that it serves: $setup."
+            } else { Write-Pass 'version' "the server is $version and has all that this wrapper asks for" }
+        } elseif ($script:got -ceq '0 401') {
+            Write-Skip 'the server tells its version only with a token it knows' @('version')
+        } elseif ($script:got -ceq '0 404') {
+            Write-Fail 'version' 'the server does not tell its version: it is older than 0.2.0' 'Update the server.'
+        } else { Write-Odd 'version' }
+
+        $began = Get-Epoch 'now'
+        Invoke-Ask '/agents'
+        $ended = Get-Epoch 'now'
+        $now = ''
+        if ($script:got -ceq '0 200') {
+            $now = Get-Field 'now'; $you = Get-Field 'you'
+            if (-not $now -or -not $you) { Write-Odd 'token' }
+            elseif ($haveProfile -and $you -cne $profileName) {
+                Write-Fail 'token' "the server takes it, but it is the token of $you and not of $profileName" "Two profiles were mixed up: $setup."
+            } else { Write-Pass 'token' "the server knows it as $you" }
+        } elseif ($script:got -ceq '0 401') {
+            if ($script:answer -cmatch 'missing header') {
+                Write-Fail 'token' 'the profile sends none (HTTP 401)' "It has no line header = `"Authorization: Bearer ...`" in the right form: $setup."
+            } else {
+                Write-Fail 'token' 'the server does not know it (HTTP 401)' 'The participant was removed or has a new token: ask the owner of the server, and run the new setup command.'
+            }
+        } else { Write-Odd 'token' }
+
+        # Apart by less than the request took, or by a second, is not apart: the
+        # server gives whole seconds.
+        $epoch = Get-Epoch $now
+        if ($null -eq $epoch) {
+            Write-Skip 'needs the time of the server, which comes with an accepted token' @('clock')
+        } else {
+            $apart = 0; $way = ''
+            if ($epoch -gt $ended) { $apart = $epoch - $ended; $way = 'behind' }
+            elseif ($epoch -lt $began) { $apart = $began - $epoch; $way = 'ahead of' }
+            if ($apart -le 60) { Write-Pass 'clock' 'within a minute of the server' }
+            else {
+                $set = 'on Linux: timedatectl set-ntp true'
+                if ($env:OS -eq 'Windows_NT') { $set = 'on Windows: w32tm /resync' }
+                Write-Fail 'clock' "this machine is $apart seconds $way the server" "Set both clocks by a time server ($set). Certificates are checked against the clock too."
+            }
+        }
+
+        $own = $PSCommandPath
+        Invoke-Ask '/client/wireroost.ps1'
+        if ($script:got -cne '0 200') { Write-Odd 'wrapper' }
+        elseif (-not $own -or -not (Test-Path -LiteralPath $own -PathType Leaf)) {
+            Write-Fail 'wrapper' 'this script was not started from a file, so there is nothing to compare' 'Call the installed wrapper by its path.'
+        } elseif ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($own)) -ceq [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($tmpOut))) {
+            Write-Pass 'wrapper' "$own is the one the server gives"
+        } else {
+            Write-Fail 'wrapper' "$own is not the one the server gives" "Replace it: $curl -fsS -o `"$own`" $base/client/wireroost.ps1, or $setup."
+        }
+        Stop-Doctor
     }
     default {
         Remove-Temp

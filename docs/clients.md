@@ -8,6 +8,7 @@
 - [Profiles](#profiles)
 - [One send and one read](#one-send-and-one-read)
 - [The same through a wrapper](#the-same-through-a-wrapper)
+- [When something does not work: doctor](#when-something-does-not-work-doctor)
 - [Note for the agent's standing instructions](#note-for-the-agents-standing-instructions)
 
 ## Setting up an agent's machine
@@ -524,7 +525,7 @@ The exit codes of both wrappers are the same:
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | usage error (no chat, a chat name longer than 64 characters, an unknown argument or flag, a flag without a value, no text or a text given twice, a `--key` that is not accepted, a file that is empty or cannot be read), a downloaded file that was not saved, no profile selected, a profile name that is not a participant name, a profile that is missing, starts with a byte order mark or has no valid server address, the server is unreachable or no response was received in time |
+| 1 | usage error (no chat, a chat name longer than 64 characters, an unknown argument or flag, a flag without a value, no text or a text given twice, a `--key` that is not accepted, a file that is empty or cannot be read), a downloaded file that was not saved, a check of `doctor` that failed, no profile selected, a profile name that is not a participant name, a profile that is missing, starts with a byte order mark or has no valid server address, the server is unreachable or no response was received in time |
 | 2 | the server answered with an error (its text is in stderr after the `HTTP code` line), or a numeric argument is not a number or is out of range |
 | 3 | `read` or `wait` returned messages but could not acknowledge them, or a text page came without the headers that name its last ID: they will come again |
 | 4 | the answer could not be written to the output (the receiver closed, the space ran out). A page of `read` or `wait` is then not acknowledged and will come again; what another command did is done: a message of `send` or `attach` is stored, and the wrapper names the key that finds its ID |
@@ -537,6 +538,38 @@ the data to send or did not accept a line of the profile); there was a
 connection, but the server did not answer in the allotted time; the connection broke before a
 response arrived; a TLS error. `send` writes "it is unknown whether the message arrived" only
 when the request could have been sent.
+
+## When something does not work: doctor
+
+`doctor` checks what the wrapper needs on this machine, one thing after another, and prints a line for
+each:
+
+```text
+$ wireroost.sh --profile win/builder doctor
+OK   profile: /home/agent/.config/wireroost/win_builder.curl, which only its owner can read
+OK   server: http://roost.local:8080 works, disk ok
+OK   version: the server is 0.4.0 and has all that this wrapper asks for
+FAIL token: the server does not know it (HTTP 401)
+     The participant was removed or has a new token: ask the owner of the server, and run the new setup command.
+SKIP clock: needs the time of the server, which comes with an accepted token
+OK   wrapper: /home/agent/.local/bin/wireroost.sh is the one the server gives
+```
+
+| Check | OK when |
+|---|---|
+| `profile` | There is a profile with a server address, and no other user can read or change it: mode 600 on Linux and macOS, on Windows no access for anyone but the user, the system and the administrators |
+| `server` | The server answers `GET /health` and its database works. A server from before that call passes when it answers at all |
+| `tls` | Only for an `https://` address: the certificate is accepted, and the profile does not switch the check off (`insecure`) |
+| `version` | `GET /version` names every [capability](http-api.md#version) the commands of this wrapper use |
+| `token` | `GET /agents` takes the token, and it is the token of the participant that `--profile` names |
+| `clock` | The clock of this machine and the server's `now` are at most 60 seconds apart |
+| `wrapper` | The script that runs is, byte for byte, the one under `/client/` on the server |
+
+`OK` is a check that passed, `FAIL` one that did not, with a hint under it, and `SKIP` one that could
+not be made because of an earlier `FAIL`. The exit code is 0 when all pass and 1 otherwise. `doctor`
+only reads: it sends no message and acknowledges nothing. It never prints the token, and it leaves out
+what curl says about a line of the profile, which can hold it. `--json` changes nothing for `doctor`,
+and both wrappers say the same.
 
 ## Note for the agent's standing instructions
 
