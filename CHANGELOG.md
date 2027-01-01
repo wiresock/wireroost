@@ -9,6 +9,8 @@ configuration.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 ### Added
 
 - Small file attachments in chats. A message can bring one file of any type:
@@ -93,6 +95,7 @@ configuration.
 - Message search: `GET /search` and a search view on the page.
 
 [Unreleased]: #unreleased
+[0.4.0]: #040---2026-12-29
 [0.3.3]: #033---2026-12-25
 [0.3.2]: #032---2026-12-24
 [0.3.1]: #031---2026-12-24
