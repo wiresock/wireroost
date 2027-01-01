@@ -385,6 +385,8 @@ pub(super) async fn upload(
         storage: app.storage.clone(),
     };
     let notify = app.notifier();
+    let counters = app.counters.clone();
+    let with_ack = msg.ack.is_some();
     let name = chat.clone();
     let (id, repeat, files) = app
         .db
@@ -394,6 +396,7 @@ pub(super) async fn upload(
             drop(turn);
             let (id, repeat) = match posted? {
                 PostOutcome::Created(id) => {
+                    counters.sent(with_ack);
                     notify();
                     (id, false)
                 }

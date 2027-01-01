@@ -36,8 +36,8 @@ USER wireroost
 WORKDIR /var/lib/wireroost
 VOLUME ["/var/lib/wireroost"]
 EXPOSE 8080
-# The page is served without a token; a reply means the server accepts connections.
+# Asks GET /health at the address that the configuration names.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+  CMD ["/usr/local/bin/wireroost", "health", "--config", "/var/lib/wireroost/wireroost.toml"]
 ENTRYPOINT ["/usr/local/bin/wireroost"]
 CMD ["serve", "--config", "/var/lib/wireroost/wireroost.toml"]

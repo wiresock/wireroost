@@ -150,6 +150,15 @@ fn mib(bytes: u64) -> String {
 /// How many bytes the files on the server take.
 pub(super) const KEPT: &str = "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE stored = 1";
 
+/// The same as a number; 0 without the table.
+pub(super) fn kept_bytes(conn: &Connection) -> rusqlite::Result<u64> {
+    if !has_attachments_table(conn)? {
+        return Ok(0);
+    }
+    let kept: i64 = conn.query_row(KEPT, [], |r| r.get(0))?;
+    Ok(kept.max(0) as u64)
+}
+
 /// How many of them came from one participant. `CROSS JOIN` has SQLite go
 /// through the files and look up the message of each, not the other way
 /// round: there are far fewer files than messages.
@@ -179,7 +188,7 @@ pub(super) fn check_room(
                 .into(),
         );
     }
-    let kept = conn.query_row(KEPT, [], |r| r.get::<_, i64>(0))?.max(0) as u64;
+    let kept = kept_bytes(conn)?;
     if kept.saturating_add(size) > new.total_limit {
         return refused(format!(
             "the files on this server take {} of the {} they may take together \

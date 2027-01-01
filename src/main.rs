@@ -9,6 +9,7 @@ mod attachment;
 mod config;
 mod db;
 mod error;
+mod health;
 mod manage;
 mod managed;
 mod reload;
@@ -48,6 +49,8 @@ Usage:
                                                 opens and that it is intact; --standalone: a
                                                 backup file that must stand alone, with no
                                                 -wal, -shm or -journal next to it
+  {COMMAND} health [--url URL] [--config PATH]  ask the running server whether it works:
+                                                exit code 0 when it does, 1 when not
   {COMMAND} version
 
 The configuration is ./{DEFAULT_CONFIG} unless --config (or -c) names another file.
@@ -93,10 +96,16 @@ backup and check-db only read the database. backup works on a stopped server
 and usually on a running one; GET /backup with the owner token always works
 while the server runs. Check a backup with check-db --standalone before a
 restore: a restore installs that one file, so the check reads it alone.
+
+health calls GET /health, which needs no token, and gives up after {} seconds.
+It asks the server at --url URL (http:// only), else at the address that listen
+in the configuration names, this machine when that is 0.0.0.0. Without a
+configuration file it asks at the default port of this machine.
 ",
         managed::FILE_NAME,
         names::DEFAULT_DB,
-        managed::FILE_NAME
+        managed::FILE_NAME,
+        health::LIMIT.as_secs()
     )
 }
 
@@ -129,6 +138,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         Some("check-db") => {
             check_db_args(rest).and_then(|(path, standalone)| check_db(&path, standalone))
         }
+        Some("health") => health(rest),
         Some("version") | Some("--version") | Some("-V") => {
             show(&format!("{COMMAND} {}\n", env!("CARGO_PKG_VERSION")))
         }
@@ -587,6 +597,9 @@ fn check(path: PathBuf) -> Result<(), String> {
         said.push_str(&format!("Address for the agents (public_url): {url}\n"));
     }
     said.push_str(&attachment_summary(&cfg));
+    if cfg.metrics {
+        said.push_str("Metrics: GET /metrics, with an owner token\n");
+    }
     for e in &participants {
         let owner = if e.participant.owner { " (owner)" } else { "" };
         said.push_str(&format!(
@@ -707,6 +720,49 @@ fn check_db(path: &Path, standalone: bool) -> Result<(), String> {
     let line =
         db::check_db(path, standalone).map_err(|why| format!("{}: {why}", path.display()))?;
     report(&format!("{line}\n"));
+    Ok(())
+}
+
+/// `health`: whether the running server works. Its answer is the exit code,
+/// like that of `check`.
+fn health(args: &[OsString]) -> Result<(), String> {
+    let mut url: Option<String> = None;
+    let mut config: Option<PathBuf> = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some(flag @ ("--config" | "-c")) if config.is_none() => {
+                let path = rest
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a path\n\n{}", usage()))?;
+                config = Some(PathBuf::from(path));
+            }
+            Some("--url") if url.is_none() => {
+                let given = rest
+                    .next()
+                    .ok_or_else(|| format!("--url needs an address\n\n{}", usage()))?;
+                url = Some(text(given)?.to_owned());
+            }
+            Some(one) if url.is_none() && one.starts_with("--url=") => {
+                url = Some(one["--url=".len()..].to_owned());
+            }
+            _ => return Err(unexpected(arg)),
+        }
+    }
+    let target = match url {
+        Some(url) => {
+            let url = setup::checked_url(&url).map_err(|why| format!("--url: {why}"))?;
+            health::Target::of_url(&url)?
+        }
+        None => health::Target::of_listen(&match &config {
+            Some(path) => config::Config::listen_of(path)?,
+            None if Path::new(DEFAULT_CONFIG).exists() => {
+                config::Config::listen_of(Path::new(DEFAULT_CONFIG))?
+            }
+            None => config::default_listen(),
+        }),
+    };
+    report(&health::ask(&target, health::LIMIT)?);
     Ok(())
 }
 
