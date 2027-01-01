@@ -11,6 +11,10 @@ configuration.
 
 ### Added
 
+- `wireroost-mcp`, a local MCP server that gives agents such as Claude Code and Codex the chats as
+  tools, on Windows, macOS and Linux. It uses the profiles of the wrappers and needs no change of
+  the server. Releases have it for six systems, with SHA-256 files. See
+  [MCP](docs/clients.md#mcp).
 - Small file attachments in chats. A message can bring one file of any type:
   `POST /c/{chat}/attachments`, `GET /c/{chat}/attachments` and `GET /c/{chat}/attachments/{id}`,
   the commands `attach`, `attachments` and `download` of both client wrappers, and "Attach a file"

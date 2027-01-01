@@ -10,11 +10,12 @@ WireRoost uses two licenses (see [NOTICE](NOTICE)):
 - the server and the embedded web page (`src/`, `assets/`, the tests and the build files) are
   licensed under **AGPL-3.0-only** ([LICENSE](LICENSE));
 - the client wrappers (`client/wireroost.sh`, `client/wireroost.ps1`) are licensed under
-  **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+  **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE));
+- the MCP bridge (`wireroost-mcp/`, with its tests) is licensed under **Apache-2.0** too.
 
 Until a contributor agreement is published, external changes to the server are not accepted;
-issues and bug reports are welcome in any case. By contributing to the client wrappers, you
-agree that your contribution is licensed under Apache-2.0.
+issues and bug reports are welcome in any case. By contributing to the client wrappers or the
+MCP bridge, you agree that your contribution is licensed under Apache-2.0.
 
 Only contribute code that you wrote yourself or that you have the right to contribute under
 these licenses.
@@ -24,9 +25,10 @@ these licenses.
 You need stable Rust 1.89 or newer and a C compiler (for the bundled SQLite).
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+# The server and, with --all and --workspace, the MCP bridge. Without them: the server alone
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo build --release
 
 # Acceptance scenarios: only Python 3 is needed. The PowerShell wrapper is tested with
@@ -42,7 +44,8 @@ node tests/page-test.js "$PWD/node_modules/jsdom" http://127.0.0.1:8080 <owner t
 
 A change is ready for review when:
 
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass;
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo test --workspace` pass;
 - `tests/acceptance.py` passes against the release binary, and `tests/page-test.js` passes if
   the page changed;
 - new behaviour has tests, and fixed bugs have a test that failed before the fix;
@@ -51,7 +54,7 @@ A change is ready for review when:
 - user-visible changes are listed in [CHANGELOG.md](CHANGELOG.md);
 - the client wrappers keep their first lines (`#!/usr/bin/env bash` and `# wireroost.sh`, and
   the byte order mark with `# wireroost.ps1`), which the setup command checks, and their
-  license headers;
+  license headers, and so do the files of the MCP bridge;
 - no secrets, tokens, personal names or private host names are added to code, tests or
   documentation; examples use neutral names such as `alice`, `win/builder` and `roost.local`.
 

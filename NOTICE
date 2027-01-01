@@ -14,4 +14,9 @@ WireRoost is licensed under two licenses, depending on the part:
     serves them to the agents' machines; each of them keeps its own license
     and its own license notice.
 
-Third-party components and their licenses are listed in THIRD-PARTY-NOTICES.md.
+  * The MCP bridge, everything in wireroost-mcp/ with its tests, is licensed
+    under the Apache License, Version 2.0 (Apache-2.0) as well. It is a program
+    of its own and holds no part of the server.
+
+Third-party components and their licenses are listed in THIRD-PARTY-NOTICES.md,
+those of the MCP bridge in wireroost-mcp/THIRD-PARTY-NOTICES.md.

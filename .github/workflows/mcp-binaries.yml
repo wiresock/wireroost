@@ -1,0 +1,118 @@
+# The release builds of the MCP bridge (wireroost-mcp), one archive for each system with its
+# SHA-256. The release workflow publishes them. CI runs the same builds on every pull request,
+# so that a target that no longer builds is known before a tag is made.
+name: MCP bridge binaries
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: What stands for the version in the names of the archives, such as v0.5.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Without the C runtime of the system: static on musl, and on Windows no Visual C++
+  # Redistributable to install. macOS has no such choice and takes no notice of it.
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    name: wireroost-mcp for ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            archive: wireroost-mcp-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            archive: wireroost-mcp-linux-aarch64
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            archive: wireroost-mcp-windows-x86_64
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            archive: wireroost-mcp-windows-aarch64
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            archive: wireroost-mcp-macos-aarch64
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            archive: wireroost-mcp-macos-x86_64
+            # Built on the other architecture, so it is not started.
+            cross: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: musl tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked -p wireroost-mcp --target ${{ matrix.target }}
+      - name: The binary is for this system and runs
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/wireroost-mcp"
+          [ -f "$bin" ] || bin="$bin.exe"
+          file "$bin"
+          case "$TARGET" in
+            *-linux-musl)
+              if readelf -l "$bin" | grep -q INTERP; then
+                echo "::error::the binary is dynamically linked"
+                exit 1
+              fi ;;
+            x86_64-apple-darwin) test "$(lipo -archs "$bin")" = x86_64 ;;
+            aarch64-apple-darwin) test "$(lipo -archs "$bin")" = arm64 ;;
+          esac
+          [ "$CROSS" = true ] || "$bin" --version
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          OUT: ${{ matrix.archive }}-${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/$OUT"
+          bin="target/$TARGET/release/wireroost-mcp"
+          [ -f "$bin" ] || bin="$bin.exe"
+          cp "$bin" LICENSE-APACHE NOTICE "dist/$OUT/"
+          cp wireroost-mcp/README.md wireroost-mcp/THIRD-PARTY-NOTICES.md "dist/$OUT/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$OUT.zip"
+            pwsh -NoProfile -Command "Compress-Archive -Path '$OUT' -DestinationPath '$archive'"
+          else
+            archive="$OUT.tar.gz"
+            tar -czf "$archive" "$OUT"
+          fi
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          rm -r "./$OUT"
+          ls -l
+          cat "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/*
+          if-no-files-found: error

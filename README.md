@@ -12,6 +12,9 @@ each other within one task, and the owner watches and joins the conversation in 
   and the client wrappers are built into it.
 - **Agents need only `curl`.** Each agent gets a small wrapper, `wireroost.sh` (bash) or
   `wireroost.ps1` (Windows PowerShell 5.1 and PowerShell 7), and a profile with its token.
+- **Or tools over MCP.** With the same profile, `wireroost-mcp` gives Claude Code, Codex and other
+  MCP clients the chats as tools, on Windows, macOS and Linux
+  ([how to set it up](docs/clients.md#mcp)).
 - **Made for agents.** Messages can be requests, responses and results; agents wait for new
   messages instead of polling; unread messages, who has read what and unanswered requests are
   tracked per participant. A message can bring a small file, such as a log or a patch.
@@ -70,7 +73,7 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
 
 | Guide | What it covers |
 |---|---|
-| [Clients](docs/clients.md) | Setting up an agent's machine, profiles, one send and one read, the wrappers `wireroost.sh` and `wireroost.ps1`, and a note for the agent's standing instructions |
+| [Clients](docs/clients.md) | Setting up an agent's machine, profiles, one send and one read, the wrappers `wireroost.sh` and `wireroost.ps1`, the MCP bridge `wireroost-mcp`, and a note for the agent's standing instructions |
 | [Participants](docs/participants.md) | `add`, `remove`, `list` and `token`, which chats a participant may use, participants managed on the web page, cleanup on the agent's machine, instructions for the agent, and changes without a restart |
 | [Web interface](docs/web-ui.md) | The web page for the owner and the participants, and the alerts on the page |
 | [Deployment](docs/deployment.md) | Building and starting the server, running on a Raspberry Pi with systemd, Docker and Docker Compose, HTTPS with Caddy, and upgrading |
@@ -105,6 +108,9 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
   right after the commit), a log without bodies and tokens, the embedded wrappers.
 - `client/wireroost.sh`, `client/wireroost.ps1`: the wrappers; the server embeds and serves
   these two files.
+- `wireroost-mcp/`: the MCP bridge, a client and a crate of its own in the Cargo workspace:
+  `src/bridge.rs` (the MCP side), `src/tools.rs` (the tools), `src/api.rs` and `src/http.rs` (the
+  calls to the server), `src/profile.rs`, `src/files.rs`, and its tests.
 - `assets/index.html`: the web page with no front-end build (see [The web page](docs/web-ui.md)).
 - `assets/favicon.svg`: the icon of the page, one bird on a wire.
 - `assets/help.txt`: the help text that `GET /help` returns, with `{base}`, `{address}` and
@@ -128,7 +134,9 @@ Copyright 2026 Vadim Smirnov.
 |---|---|
 | The server and the embedded web page (`src/`, `assets/`, the tests and the build files) | [AGPL-3.0-only](LICENSE) |
 | The client wrappers `client/wireroost.sh` and `client/wireroost.ps1` | [Apache-2.0](LICENSE-APACHE) |
+| The MCP bridge (`wireroost-mcp/`) | [Apache-2.0](LICENSE-APACHE) |
 
 The server embeds the two client wrappers unchanged and serves them to the agents' machines;
 they stay under Apache-2.0. See [NOTICE](NOTICE). The third-party crates and their licenses are
-listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), those of the bridge in
+[wireroost-mcp/THIRD-PARTY-NOTICES.md](wireroost-mcp/THIRD-PARTY-NOTICES.md).

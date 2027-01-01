@@ -208,7 +208,7 @@ scheduled. F1 is already scheduled before the trial by the
 | F2 | Waiting for a specific reply | Small | 2 | Nothing |
 | F3 | Shared project context | Medium | 3 | Nothing; the main item of version 1.1 in the original design |
 | F4 | Resource reservations (leases) | Medium | 4 | Nothing |
-| F5 | MCP adapter | Medium | 5 | Owner decision 1 |
+| F5 | MCP adapter | Medium | 5 | **Done**: `wireroost-mcp` |
 | F6 | Configurable retention | Small | 6 | Owner decision 6 |
 
 The plan's "Later" items map onto these: shared project context is F3, MCP is F5, storage
@@ -339,8 +339,13 @@ wireroost unlock rpi5
 
 ### F5. MCP adapter
 
-**Proposed**, depends on owner decision 1. Agents that cannot conveniently run a terminal
-command get an optional MCP interface.
+**Done:** the crate `wireroost-mcp`, see [MCP](clients.md#mcp) in the guide for clients. Agents that
+support MCP get the chats as tools. What was built differs from the proposal below in two points:
+`read_new` acknowledges nothing and `ack` is always a call of its own, and a wait lasts 50 seconds at
+most, because some clients give a tool up after a minute. It also has the tools for files, `requests`
+and `chats`.
+
+The proposal:
 
 - The HTTP API stays the protocol; the MCP adapter is a client of it, with a profile like a
   wrapper's, and offers tools such as `send`, `read`, `wait`, `inbox`, `history`, `get`,
@@ -444,7 +449,7 @@ The six decisions of the original plan keep their numbers. Decisions 7 onwards a
 
 | # | Decision | Status |
 |---|---|---|
-| 1 | Which agents and which operating systems will be connected. This decides whether a Windows PowerShell 5.1 check and MCP are needed. The owner described the wish that an agent on Windows gives tasks to an agent on a Mac and receives the answers, and asked how two agents of different vendors on one machine, and MCP, would work. These were design questions, not decisions | **Open** |
+| 1 | Which agents and which operating systems will be connected. This decides whether a Windows PowerShell 5.1 check and MCP are needed. The owner described the wish that an agent on Windows gives tasks to an agent on a Mac and receives the answers, and asked how two agents of different vendors on one machine, and MCP, would work. These were design questions, not decisions | **Decided for MCP:** it is built for Windows, macOS and Linux (F5). The rest is open |
 | 2 | Whether to turn on GitHub Actions and publish the first release, WireRoost 0.2.0 (decision 9), with ready builds. Release automation should validate artifacts before publication | **Open**; no CI and no release exist |
 | 3 | What comes first in version 1.1: one-command connection (as the plan proposed) or shared project context (as in the original design) | **Settled in practice:** one-command connection was built first (Stage 1); shared project context is still ahead (F3) |
 | 4 | Whether to deliver to a new participant every message addressed to it, not only those in the last 20, and the same for a participant who waited in a still empty chat before a restart | **Decided: yes**, implemented in Step 12 (PR #11) |

@@ -1,5 +1,6 @@
 # Release builds for WireRoost: static Linux binaries for x86-64 and ARM64 with SHA-256
-# checksums, a multi-architecture container image on GHCR, and a GitHub Release.
+# checksums, the MCP bridge for Linux, Windows and macOS (mcp-binaries.yml), a
+# multi-architecture container image on GHCR, and a GitHub Release.
 # When the tagged version is not already on crates.io, a protected environment
 # gates OIDC-based publication with a short-lived crates.io token.
 #
@@ -28,13 +29,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: The tag matches the crate version
+      - name: The tag matches the version of both crates
         run: |
-          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          test "${GITHUB_REF_NAME}" = "v${version}" || {
-            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
-            exit 1
-          }
+          for manifest in Cargo.toml wireroost-mcp/Cargo.toml; do
+            version="$(grep -m1 '^version' "$manifest" | cut -d'"' -f2)"
+            test "${GITHUB_REF_NAME}" = "v${version}" || {
+              echo "::error::tag ${GITHUB_REF_NAME} does not match ${manifest} version ${version}"
+              exit 1
+            }
+          done
 
   binaries:
     needs: preflight
@@ -88,16 +91,23 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
+  mcp-binaries:
+    needs: preflight
+    name: MCP bridge
+    uses: ./.github/workflows/mcp-binaries.yml
+    with:
+      version: ${{ github.ref_name }}
+
   validate:
-    name: Verify both binary archives
-    needs: binaries
+    name: Verify the binary archives
+    needs: [binaries, mcp-binaries]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          # Only the two binary archives; docker/build-push-action also stores a
+          # Only the binary archives; docker/build-push-action also stores a
           # *.dockerbuild artifact in the run, which is not a zip and must not be downloaded.
-          pattern: wireroost-linux-*
+          pattern: wireroost-*
           path: dist
           merge-multiple: true
       - name: Checksums
@@ -105,10 +115,16 @@ jobs:
           set -euo pipefail
           cd dist
           for arch in x86_64 aarch64; do
-            archive="wireroost-linux-${arch}-${GITHUB_REF_NAME}.tar.gz"
-            test -s "$archive"
-            test -s "$archive.sha256"
-            sha256sum -c "$archive.sha256"
+            for archive in \
+              "wireroost-linux-${arch}-${GITHUB_REF_NAME}.tar.gz" \
+              "wireroost-mcp-linux-${arch}-${GITHUB_REF_NAME}.tar.gz" \
+              "wireroost-mcp-macos-${arch}-${GITHUB_REF_NAME}.tar.gz" \
+              "wireroost-mcp-windows-${arch}-${GITHUB_REF_NAME}.zip"
+            do
+              test -s "$archive"
+              test -s "$archive.sha256"
+              sha256sum -c "$archive.sha256"
+            done
           done
 
   image:
@@ -162,9 +178,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          # Only the two binary archives; docker/build-push-action also stores a
+          # Only the binary archives; docker/build-push-action also stores a
           # *.dockerbuild artifact in the run, which is not a zip and must not be downloaded.
-          pattern: wireroost-linux-*
+          pattern: wireroost-*
           path: dist
           merge-multiple: true
       - name: Checksums
