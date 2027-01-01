@@ -8,6 +8,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +20,10 @@ use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
 use common::stub::{Act, Seen, Stub, about, error, text, version};
 use common::{Bridge, Home, Reply, names, new_token};
+
+/// What a server of 0.3.3 can do.
+const NEEDED: &str =
+    "agents chats history idempotency inbox read-new requests search send status text-format";
 
 const SHA256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -262,12 +267,12 @@ fn a_bad_call_does_not_reach_the_server() {
         (
             "send",
             json!({"chat": "lab", "text": format!("my token is {token}")}),
-            "holds the token",
+            "holds the token of your profile",
         ),
         (
             "set_status",
             json!({"state": "idle", "text": token.as_str()}),
-            "holds the token",
+            "holds the token of your profile",
         ),
         (
             "attach",
@@ -282,7 +287,7 @@ fn a_bad_call_does_not_reach_the_server() {
         (
             "attach",
             json!({"chat": "lab", "path": home.profile_path("win/builder")}),
-            "the file holds the token",
+            "the file holds the token of your profile",
         ),
         (
             "download",
@@ -847,6 +852,180 @@ fn the_token_is_taken_out_of_every_text() {
         bridge.tool("agents", json!({})).err(),
         "HTTP 500: Bearer [token removed]"
     );
+    let (_, errors) = bridge.end();
+    assert!(!errors.contains(&token), "{errors}");
+}
+
+/// Every way out of the process that is no result of a tool.
+#[test]
+fn the_token_is_in_nothing_the_bridge_says_about_itself() {
+    let (home, token) = (Home::new(), new_token());
+    let run = |command: &mut std::process::Command| {
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code().unwrap(), String::from_utf8(text).unwrap())
+    };
+    let clean = |text: &str, part: &str| {
+        assert!(!text.contains(&token), "{text}");
+        assert!(text.contains(part), "{text}\n  does not have: {part}");
+    };
+
+    // A server that gives the token as its version, at an address with it.
+    let quoted = token.clone();
+    let stub = Stub::start(move |_| about("WireRoost", &quoted, NEEDED));
+    let url = format!("{}/{token}", stub.url);
+    home.profile("alice", &url, &token);
+    let (code, text) = run(&mut home.command(&["--profile", "alice", "--check"]));
+    assert_eq!(code, 0);
+    clean(&text, "OK: WireRoost [token removed] at http://");
+    let old = token.clone();
+    let stub = Stub::start(move |_| about("WireRoost", &old, "send"));
+    home.profile("old", &stub.url, &token);
+
+    // Files with the token in their name: certificates, and profiles that
+    // are refused, among them some the token can hardly be read from.
+    let missing = home.0.join(format!("{token}.crt"));
+    let path = home.profile("bob", "https://localhost:1", &token);
+    let line = format!("cacert = {}\n", Value::from(missing.to_str().unwrap()));
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + &line).unwrap();
+    let good = format!("# wireroost-url: http://h\nheader = \"Authorization: Bearer {token}\"\n");
+    let utf16: Vec<u8> = good.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let bad = [
+        (format!("{good}proxy = p\n").into_bytes(), "option proxy"),
+        (
+            good.replace("Bearer ", "Bearer").into_bytes(),
+            "must be Bearer",
+        ),
+        (format!("{good}{good}").into_bytes(), "more than one token"),
+        (utf16, "zero byte"),
+        ([good.as_bytes(), b"\xff"].concat(), "not text in UTF-8"),
+    ];
+    let mut cases = vec![
+        (vec!["--profile", "old"], None, "which does not work with"),
+        (
+            vec!["--profile", "bob"],
+            None,
+            "cannot use the certificates in",
+        ),
+        // The token where the name belongs.
+        (vec!["--profile", &token], None, "there is no profile"),
+        (vec![], Some(missing), "cannot read the profile"),
+    ];
+    for (i, (bytes, part)) in bad.into_iter().enumerate() {
+        let path = home.0.join(format!("{i}-{token}.curl"));
+        std::fs::write(&path, bytes).unwrap();
+        cases.push((vec![], Some(path), part));
+    }
+    for (args, file, part) in cases {
+        let command = |args: &[&str]| {
+            let mut command = home.command(args);
+            if let Some(file) = &file {
+                command.env("WIREROOST_CURL_CONFIG", file);
+            }
+            command
+        };
+        let (code, text) = run(&mut command(&[&args[..], &["--check"]].concat()));
+        assert_eq!(code, 1);
+        clean(&text, part);
+        for method in ["initialize", "server/discover", "tools/list"] {
+            let mut bridge = Bridge::start(command(&args));
+            let answer = match method {
+                "initialize" => bridge.initialize(),
+                _ => bridge.request(method, json!({ "_meta": modern() })),
+            };
+            clean(&answer.to_string(), part);
+            let (_, errors) = bridge.end();
+            clean(&errors, part);
+        }
+    }
+}
+
+/// Too short to be hidden: it would be found in any word, and the holes would
+/// show what it is.
+#[test]
+fn a_short_token_is_refused() {
+    let stub = Stub::of_this_version(echo);
+    let home = Home::new();
+    for (token, good) in [
+        ("removed", false),
+        ("roost-lab-7", false),
+        ("roost-lab-07", true),
+    ] {
+        home.profile("alice", &stub.url, token);
+        let out = home
+            .command(&["--profile", "alice", "--check"])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), good, "{errors}");
+        if !good {
+            assert!(errors.contains("shorter than 12 characters"), "{errors}");
+            assert!(errors.contains("alice.curl"), "{errors}");
+            assert!(!errors.contains(token), "{errors}");
+        }
+    }
+    assert_eq!(stub.seen().len(), 0);
+
+    // Not even as a part of the path.
+    let path = home.0.join("roost-7.curl");
+    std::fs::write(
+        &path,
+        "# wireroost-url: http://h\nheader = \"Authorization: Bearer roost-7\"\n",
+    )
+    .unwrap();
+    let mut command = home.command(&["--check"]);
+    command.env("WIREROOST_CURL_CONFIG", &path);
+    let (_, errors) = Bridge::start(command).wait();
+    assert!(errors.contains("shorter than 12 characters"), "{errors}");
+    assert!(!errors.contains("roost-7"), "{errors}");
+}
+
+/// The token from the side of the client: in no answer, and in no request.
+#[test]
+fn a_token_in_a_call_goes_nowhere() {
+    let stub = Stub::of_this_version(echo);
+    let (home, token) = home_for(&stub);
+    let file = home.0.join(format!("{token}.log"));
+    std::fs::write(&file, b"abc").unwrap();
+    let mut bridge = home.bridge("win/builder");
+    for (tool, args) in [
+        ("send", json!({"chat": "lab", "text": "a", "to": &token})),
+        (
+            "send",
+            json!({"chat": "lab", "text": "a", "idempotency_key": &token}),
+        ),
+        ("send", json!({"chat": &token, "text": "a"})),
+        ("search", json!({"q": &token})),
+        ("set_status", json!({"state": "idle", "text": &token})),
+        ("attach", json!({"chat": "lab", "path": &file})),
+        (
+            "attach",
+            json!({"chat": "lab", "path": &file, "name": "a.log"}),
+        ),
+        (
+            "attach",
+            json!({"chat": "lab", "path": home.profile_path("win/builder")}),
+        ),
+        ("agents", json!({ &token: 1 })),
+        ("inbox", json!({"wait": &token})),
+    ] {
+        let reply = bridge.tool(tool, args);
+        assert!(!reply.err().contains(&token), "{reply:?}");
+    }
+    for (method, params) in [
+        (token.as_str(), json!({})),
+        ("tools/call", json!({"name": &token, "arguments": {}})),
+        ("tools/call", json!({"name": "agents", "arguments": &token})),
+        ("tools/call", json!({"name": [&token]})),
+        ("tools/list", json!({"cursor": [&token]})),
+        ("resources/read", json!({"uri": &token})),
+        ("prompts/get", json!({"name": &token})),
+        ("logging/setLevel", json!({"level": &token})),
+    ] {
+        let answer = bridge.request(method, params);
+        assert!(!answer.to_string().contains(&token), "{answer}");
+    }
+    assert_eq!(stub.seen().len(), 0);
     let (_, errors) = bridge.end();
     assert!(!errors.contains(&token), "{errors}");
 }

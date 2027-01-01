@@ -17,6 +17,13 @@ impl Args {
         Args(args.unwrap_or_default())
     }
 
+    /// The arguments that are texts, with their names.
+    pub fn texts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+    }
+
     /// Takes an argument out; `null` is the same as none.
     fn take(&mut self, name: &str) -> Option<Value> {
         self.0.remove(name).filter(|value| !value.is_null())

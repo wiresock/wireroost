@@ -15,40 +15,10 @@ use std::path::{Path, PathBuf};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::http::Uri;
 
+use crate::out;
+
 /// The line of a profile that holds the server address. For curl it is a comment.
 const URL_MARK: &str = "# wireroost-url: ";
-
-/// A token shorter than this is not looked for in texts: it could be a part
-/// of any word. The tokens of `wireroost add` have 64 characters.
-const SHORTEST_SECRET: usize = 12;
-
-/// The token. It has no way into a message: `Debug` hides it, and there is
-/// no `Display`.
-#[derive(Clone)]
-pub struct Token(String);
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(..)")
-    }
-}
-
-impl Token {
-    /// `text` without the token, wherever it got there from.
-    pub fn scrub(&self, text: String) -> String {
-        if self.0.len() >= SHORTEST_SECRET && text.contains(&self.0) {
-            text.replace(&self.0, "[token removed]")
-        } else {
-            text
-        }
-    }
-
-    /// Whether the token is in what is about to be sent to a chat.
-    pub fn is_in(&self, bytes: &[u8]) -> bool {
-        let token = self.0.as_bytes();
-        token.len() >= SHORTEST_SECRET && bytes.windows(token.len()).any(|part| part == token)
-    }
-}
 
 /// The address of the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,8 +88,8 @@ pub struct Profile {
     /// The name the profile was asked for by, when it was.
     pub participant: Option<String>,
     pub base: Base,
-    pub token: Token,
-    /// `Authorization` and the other headers of the profile.
+    /// `Authorization` with the token, and the other headers of the profile.
+    /// Nothing else has the token but `out.rs`, which hides it.
     pub headers: Vec<(HeaderName, HeaderValue)>,
     /// The file of the root certificates, instead of those of the system.
     pub cacert: Option<PathBuf>,
@@ -198,8 +168,11 @@ fn profile_dirs(os: &str, env: Env) -> Vec<PathBuf> {
 /// `WIREROOST_PROFILE`, else the file in `WIREROOST_CURL_CONFIG`. It never
 /// picks one itself, also when the machine has only one: an agent that
 /// forgot its name must not speak with the token of another.
+///
+/// An error has no token in it, also when the file is not one the bridge can
+/// read, or the token stands where the name or the path belongs.
 pub fn load(name: Option<String>, env: Env) -> Result<Profile, String> {
-    load_on(std::env::consts::OS, name, env)
+    load_on(std::env::consts::OS, name, env).map_err(|e| out::clean_of_strangers(&e))
 }
 
 fn load_on(os: &str, name: Option<String>, env: Env) -> Result<Profile, String> {
@@ -236,7 +209,42 @@ fn load_on(os: &str, name: Option<String>, env: Env) -> Result<Profile, String> 
     let bytes = std::fs::read(&path)
         .map_err(|e| format!("cannot read the profile {}: {e}", path.display()))?;
     let url = text_var(env, "WIREROOST_URL")?;
-    parse(&bytes, name, url).map_err(|e| format!("{e}: {}", path.display()))
+    parse(&bytes, name, url).map_err(|e| {
+        let shown = path.display().to_string();
+        // A short token cannot be hidden anywhere, so the path goes.
+        let short = suspects(&bytes)
+            .into_iter()
+            .inspect(|word| out::hide(word))
+            .any(|word| word.len() < out::SHORTEST && shown.contains(&word));
+        if short { e } else { format!("{e}: {shown}") }
+    })
+}
+
+/// What could be the token in a file that is no profile: every word after
+/// `Bearer`, or after `Authorization` in a line without that.
+fn suspects(bytes: &[u8]) -> Vec<String> {
+    // UTF-16 has zero bytes between the letters.
+    let bytes: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
+    let text = String::from_utf8_lossy(&bytes);
+    let mut words = Vec::new();
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        let Some(at) = low.rfind("bearer").map(|at| at + 6).or_else(|| {
+            let at = low.find("authorization")?;
+            Some(at + "authorization".len())
+        }) else {
+            continue;
+        };
+        let is_end = |c: char| c == '"' || c == '\u{fffd}' || c.is_whitespace();
+        words.extend(
+            line[at..]
+                .split(is_end)
+                .map(|word| word.trim_matches([':', '=']))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    words
 }
 
 /// The profile in `bytes`; `url` wins over the address in it. An error says
@@ -253,7 +261,7 @@ fn parse(
         .map_err(|_| "the profile is not text in UTF-8: save the file as UTF-8".to_owned())?;
     let mut addresses = Vec::new();
     let mut headers = Vec::new();
-    let mut token = None;
+    let mut token = false;
     let mut cacert = None;
     for (number, line) in text.split('\n').enumerate() {
         let number = number + 1;
@@ -301,7 +309,14 @@ fn parse(
                         .ok_or(format!(
                             "line {number} of the profile: the header Authorization must be Bearer and the token"
                         ))?;
-                    if token.replace(Token(found.to_owned())).is_some() {
+                    out::hide(found);
+                    if found.len() < out::SHORTEST {
+                        return Err(format!(
+                            "line {number} of the profile: the token is shorter than {} characters. The bridge cannot keep such a token out of what it says, and it is easy to guess: give the participant a new one, as wireroost add makes them",
+                            out::SHORTEST
+                        ));
+                    }
+                    if std::mem::replace(&mut token, true) {
                         return Err("the profile has more than one token, leave one".into());
                     }
                 }
@@ -325,9 +340,12 @@ fn parse(
             }
         }
     }
-    let token = token.ok_or(
-        "the profile has no line with the token: header = \"Authorization: Bearer TOKEN\"",
-    )?;
+    if !token {
+        return Err(
+            "the profile has no line with the token: header = \"Authorization: Bearer TOKEN\""
+                .into(),
+        );
+    }
     let base = match url {
         Some(url) => Base::parse(&url).ok_or(
             "WIREROOST_URL: not an address such as http://roost.local:8080. The profile",
@@ -341,7 +359,6 @@ fn parse(
     Ok(Profile {
         participant,
         base,
-        token,
         headers,
         cacert,
     })
@@ -422,7 +439,7 @@ mod tests {
             assert_eq!((p.base.host.as_str(), p.base.port), ("roost.local", 8080));
             assert_eq!(p.headers.len(), 1, "the bridge sets Content-Type itself");
             assert_eq!(p.headers[0].1, format!("Bearer {TOKEN}"));
-            assert!(p.token.is_in(format!("a{TOKEN}b").as_bytes()));
+            assert!(out::holds_token(format!("a{TOKEN}b").as_bytes()));
         }
     }
 
@@ -438,7 +455,8 @@ mod tests {
             "header = \"Authorization: \\Bearer abcabcabcabc\"",
         ] {
             let p = read(&format!("# wireroost-url: http://h\n\n# a note\n{line}\n")).unwrap();
-            assert!(p.token.is_in(b"abcabcabcabc"), "{line}");
+            let header = p.headers[0].1.to_str().unwrap();
+            assert!(header.eq_ignore_ascii_case("bearer abcabcabcabc"), "{line}");
         }
         let p = read(&format!(
             "{}cacert = \"/etc/roost root.crt\"\nheader = \"X-Gate: one two\"\n",
@@ -569,10 +587,6 @@ mod tests {
     fn the_token_has_no_way_into_a_text() {
         let p = read(&setup_profile("http://h")).unwrap();
         assert!(!format!("{p:?}").contains(TOKEN), "{p:?}");
-        assert_eq!(p.token.scrub(format!("a {TOKEN}.")), "a [token removed].");
-        assert_eq!(p.token.scrub("a".into()), "a");
-        // Too short to be told from a word.
-        assert_eq!(Token("to".into()).scrub("to do".into()), "to do");
     }
 
     #[test]

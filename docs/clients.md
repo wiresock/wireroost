@@ -616,8 +616,11 @@ of the root certificates for a server with a [certificate authority of its own](
 profile with another option of curl. Without `cacert` the certificates of the system count.
 
 The token is taken from the profile only: there is no option, variable or tool argument for it. It is
-in no result, error or log line of the bridge, also when it comes back in an answer, and a text or a
-file that holds it is not sent.
+in no result, error or log line of the bridge, also when it comes back in an answer, stands in the
+name of a file or is used in place of the participant's name, and an argument or a file that holds it
+is not sent. A token of fewer than 12 characters, which `wireroost add` never makes, is refused: it
+could be a part of any word, so it cannot be hidden. The wrappers still take it; for the bridge give
+the participant a new one.
 
 ### The tools
 

@@ -15,11 +15,12 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, ServerInitializeError, serve_server};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Api, Unfit};
 use crate::args::Args;
+use crate::out::{clean, clean_line};
 use crate::tools::{self, Effect, Output};
 
 /// What a client tells the model about the server as a whole.
@@ -48,8 +49,9 @@ impl Bridge {
             inner: tokio::io::stdin(),
             gone: gone.clone(),
         };
+        let output = Cleaned::new(tokio::io::stdout());
         let bridge = Bridge { api, gone };
-        match serve_server(bridge, (input, tokio::io::stdout())).await {
+        match serve_server(bridge, (input, output)).await {
             Ok(running) => running.waiting().await.map(drop).map_err(|e| e.to_string()),
             // The client has the reason, or has gone without a question.
             Err(
@@ -64,7 +66,7 @@ impl Bridge {
     fn api(&self) -> Result<&Api, ErrorData> {
         self.api
             .as_ref()
-            .map_err(|e| ErrorData::internal_error(e.clone(), None))
+            .map_err(|e| ErrorData::internal_error(clean(e.clone()), None))
     }
 
     async fn call(&self, api: &Api, request: CallToolRequestParams) -> Result<Output, String> {
@@ -98,7 +100,7 @@ impl ServerHandler for Bridge {
             .ok()
             .and_then(|api| api.profile.participant.as_deref());
         info.instructions = Some(match name {
-            Some(name) => format!("{INSTRUCTIONS}\n- Your name there is {name}."),
+            Some(name) => clean(format!("{INSTRUCTIONS}\n- Your name there is {name}.")),
             None => INSTRUCTIONS.to_owned(),
         });
         info
@@ -150,8 +152,9 @@ impl ServerHandler for Bridge {
             _ = context.ct.cancelled() => Err("the call was cancelled".to_owned()),
             result = self.call(api, request) => result,
         };
-        // Every text that leaves goes through here.
-        let part = |text: String| ContentBlock::text(api.profile.token.scrub(text));
+        // Here as well as in `Cleaned`: a text can have JSON in it, and the token then is quoted
+        // once more on its way out.
+        let part = |text: String| ContentBlock::text(clean(text));
         Ok(match result {
             Ok(output) => {
                 let parts = [Some(output.text), output.note];
@@ -195,5 +198,112 @@ impl<R: AsyncRead + Unpin> AsyncRead for Input<R> {
             self.gone.cancel();
         }
         read
+    }
+}
+
+/// Standard output without the token. Every message to the client comes this
+/// way, also those the SDK writes itself: some of its errors quote the client.
+struct Cleaned<W> {
+    inner: W,
+    /// The message that is being written; it ends with its line.
+    line: Vec<u8>,
+    /// What goes out, and how much of it has gone.
+    ready: Vec<u8>,
+    gone: usize,
+}
+
+impl<W: AsyncWrite + Unpin> Cleaned<W> {
+    fn new(inner: W) -> Cleaned<W> {
+        Cleaned {
+            inner,
+            line: Vec::new(),
+            ready: Vec::new(),
+            gone: 0,
+        }
+    }
+
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        self.ready.extend(clean_line(line));
+    }
+
+    /// Writes what is ready, all of it.
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.gone < self.ready.len() {
+            let rest = &self.ready[self.gone..];
+            match std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, rest))? {
+                0 => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                written => self.gone += written,
+            }
+        }
+        self.ready.clear();
+        self.gone = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Cleaned<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        std::task::ready!(self.poll_ready(cx))?;
+        // One line at a time: what comes after it waits until it is written.
+        let end = bytes.iter().position(|b| *b == b'\n');
+        let taken = end.map_or(bytes.len(), |at| at + 1);
+        self.line.extend(&bytes[..taken]);
+        if end.is_some() {
+            self.end_line();
+        }
+        Poll::Ready(Ok(taken))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::task::ready!(self.poll_ready(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.line.is_empty() {
+            self.end_line();
+        }
+        std::task::ready!(self.poll_ready(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn messages_leave_without_the_token() {
+        crate::out::hide("bridge-test-1234");
+        // A pipe that takes a few bytes at a time.
+        let (mine, mut theirs) = tokio::io::duplex(5);
+        let reader = tokio::spawn(async move {
+            let mut text = String::new();
+            theirs.read_to_string(&mut text).await.unwrap();
+            text
+        });
+        let mut out = Cleaned::new(mine);
+        // The token in two writes, and two messages in one.
+        for part in [
+            "{\"a\":\"bridge-te",
+            "st-1234\"}\n{\"b\":1}\n{\"c\":\"bridge-test-1234",
+            "\"}",
+        ] {
+            out.write_all(part.as_bytes()).await.unwrap();
+            out.flush().await.unwrap();
+        }
+        out.shutdown().await.unwrap();
+        drop(out);
+        assert_eq!(
+            reader.await.unwrap(),
+            "{\"a\":\"[token removed]\"}\n{\"b\":1}\n{\"c\":\"[token removed]\"}"
+        );
     }
 }

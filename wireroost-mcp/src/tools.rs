@@ -15,6 +15,7 @@ use crate::api::{Api, Query, Sent};
 use crate::args::{Args, MAX_ID, required};
 use crate::files;
 use crate::http::Answer;
+use crate::out;
 use crate::profile::absolute;
 
 /// The longest wait of a tool. The server allows 120 seconds, but some
@@ -429,6 +430,11 @@ impl From<Answer> for Output {
 
 /// Runs a tool. An error is a text for the agent.
 pub async fn run(tool: &Tool, api: &Api, args: Args) -> Result<Output, String> {
+    // Also in a name or a key: the others see the one, and the server keeps
+    // the other.
+    for (name, text) in args.texts() {
+        without_token(name, text.as_bytes())?;
+    }
     match tool.name {
         "inbox" => inbox(api, args).await,
         "read_new" => read_new(api, args).await,
@@ -543,10 +549,10 @@ fn message_args(args: &mut Args) -> Result<(Query, Option<String>), String> {
 }
 
 /// The token in a chat would be a token for everyone in it.
-fn without_token(api: &Api, what: &str, bytes: &[u8]) -> Result<(), String> {
-    if api.profile.token.is_in(bytes) {
+fn without_token(what: &str, bytes: &[u8]) -> Result<(), String> {
+    if out::holds_token(bytes) {
         return Err(format!(
-            "{what} holds the token of your profile and was not sent"
+            "{what} holds the token of your profile, and nothing was sent"
         ));
     }
     Ok(())
@@ -557,7 +563,6 @@ async fn send(api: &Api, mut args: Args) -> Result<Output, String> {
     let text = required("text", args.text("text")?)?;
     let (query, key) = message_args(&mut args)?;
     args.end()?;
-    without_token(api, "the text", text.as_bytes())?;
     let path = format!("/c/{chat}");
     let sent = api
         .send(&path, query, "text/plain; charset=utf-8", text.into(), key)
@@ -639,7 +644,6 @@ async fn set_status(api: &Api, mut args: Args) -> Result<Output, String> {
     let state = required("state", args.text("state")?)?;
     let text = args.text("text")?.unwrap_or_default();
     args.end()?;
-    without_token(api, "the text", text.as_bytes())?;
     let query = Query::text().with("state", Some(state));
     Ok(api.write("/status", query, text).await?.into())
 }
@@ -668,8 +672,7 @@ async fn attach(api: &Api, mut args: Args) -> Result<Output, String> {
         },
     };
     let file = blocking(move || files::read(&path)).await?;
-    without_token(api, "the text", text.as_bytes())?;
-    without_token(api, "the file", &file)?;
+    without_token("the file", &file)?;
     // The text goes first and the file after it, with the length of the text
     // among the parameters: that tells the two apart.
     let query = query

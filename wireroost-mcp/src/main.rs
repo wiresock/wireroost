@@ -6,13 +6,16 @@
 //!
 //! It is a client of the HTTP API like the wrappers in `client/`, and uses
 //! their profiles. Standard output belongs to MCP; what there is to say
-//! outside it goes to standard error, never with the token in it.
+//! outside it goes to standard error, never with the token in it (`out.rs`).
+
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod api;
 mod args;
 mod bridge;
 mod files;
 mod http;
+mod out;
 mod profile;
 mod tools;
 
@@ -20,6 +23,7 @@ use std::io::IsTerminal;
 
 use api::{Api, Unfit};
 use bridge::Bridge;
+use out::say;
 
 const USAGE: &str = "\
 Usage: wireroost-mcp [--profile NAME] [--check]
@@ -49,11 +53,11 @@ fn main() {
         let arg = arg.to_string_lossy().into_owned();
         match arg.as_str() {
             "--help" | "-h" => {
-                print!("{USAGE}");
+                out::print(USAGE.trim_end());
                 return;
             }
             "--version" | "-V" => {
-                println!("wireroost-mcp {}", env!("CARGO_PKG_VERSION"));
+                out::print(concat!("wireroost-mcp ", env!("CARGO_PKG_VERSION")));
                 return;
             }
             "--check" => check = true,
@@ -78,7 +82,7 @@ fn main() {
 }
 
 fn usage_error(text: &str) -> ! {
-    eprintln!("wireroost-mcp: {text}");
+    say(text);
     std::process::exit(1);
 }
 
@@ -89,16 +93,16 @@ async fn run(name: Option<String>, check: bool) -> i32 {
         Ok(api) => match api.check().await {
             Ok(version) => {
                 if check {
-                    println!("OK: WireRoost {version} at {}", api.profile.base);
+                    out::print(&format!("OK: WireRoost {version} at {}", api.profile.base));
                 }
                 Ok(api)
             }
             // The server may be there when the first tool is called.
             Err(Unfit::Away(e)) if !check => {
-                say(&api.profile.token.scrub(e));
+                say(&e);
                 Ok(api)
             }
-            Err(Unfit::Away(e) | Unfit::Wrong(e)) => Err(api.profile.token.scrub(e)),
+            Err(Unfit::Away(e) | Unfit::Wrong(e)) => Err(e),
         },
         Err(e) => Err(e),
     };
@@ -122,10 +126,6 @@ async fn run(name: Option<String>, check: bool) -> i32 {
             1
         }
     }
-}
-
-fn say(text: &str) {
-    eprintln!("wireroost-mcp: {text}");
 }
 
 /// Ends the process. Not by returning from `main`: a read of standard input
