@@ -461,48 +461,36 @@ fn a_client_gets_the_reason_why_there_is_no_bridge() {
 
 #[test]
 fn the_server_may_come_later() {
-    let (home, token) = (Home::new(), new_token());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    home.profile("alice", &format!("http://{address}"), &token);
-    let mut bridge = home.bridge("alice");
-    let reply = bridge.tool("agents", json!({}));
-    assert!(
-        reply
-            .err()
-            .contains(&format!("server http://{address} is unreachable")),
-        "{reply:?}"
-    );
-
     let busy = Arc::new(AtomicUsize::new(0));
     let asked = busy.clone();
-    let _stub = Stub::on(
-        TcpListener::bind(address).unwrap(),
-        None,
-        move |seen| match (seen.line.as_str(), asked.fetch_add(1, Ordering::SeqCst)) {
-            ("GET /version", 0) => Act::Answer(502, vec![], b"<h1>Bad gateway".to_vec()),
+    let stub = Stub::start(move |seen| {
+        match (seen.line.as_str(), asked.fetch_add(1, Ordering::SeqCst)) {
+            ("GET /version", 0 | 1) => Act::Hang,
+            ("GET /version", 2) => Act::Answer(502, vec![], b"<h1>Bad gateway".to_vec()),
             ("GET /version", _) => about(
                 "WireRoost",
                 "0.3.3",
                 "agents chats history idempotency inbox read-new requests search send status text-format",
             ),
             _ => echo(seen),
-        },
-    );
-    let reply = bridge.tool("agents", json!({}));
-    assert!(
-        reply
-            .err()
-            .ends_with("HTTP 502, and the answer is not one of WireRoost"),
-        "{reply:?}"
-    );
+        }
+    });
+    let (home, _) = home_for(&stub);
+    // No answer at the start: the tools are there all the same.
+    let mut bridge = home.bridge("win/builder");
+    for part in [
+        "broke before the answer was there",
+        "HTTP 502, and the answer is not one of WireRoost",
+    ] {
+        let reply = bridge.tool("agents", json!({}));
+        assert!(reply.err().contains(part), "{reply:?}");
+    }
     bridge.tool("agents", json!({})).ok();
-    assert_eq!(busy.load(Ordering::SeqCst), 3);
+    assert_eq!(busy.load(Ordering::SeqCst), 5);
     bridge.tool("agents", json!({})).ok();
     assert_eq!(
         busy.load(Ordering::SeqCst),
-        4,
+        6,
         "the version is asked for once"
     );
     // A server from before attachments does all but the files.

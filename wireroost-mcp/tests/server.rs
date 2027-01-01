@@ -9,7 +9,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -65,7 +65,15 @@ struct Server {
 }
 
 impl Server {
+    /// Starts it on a port that was free a moment ago. Another program can
+    /// take the port in between, and the server then ends: another try.
     fn start() -> Server {
+        (0..5)
+            .find_map(|_| Server::try_start())
+            .expect("the server starts")
+    }
+
+    fn try_start() -> Option<Server> {
         let home = Home::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -84,19 +92,28 @@ impl Server {
         }
         let path = data.join("wireroost.toml");
         std::fs::write(&path, config).unwrap();
+        let log = data.join("log");
         let program = server_program();
         drop(listener);
         let child = Command::new(program)
             .args(["serve", "--config"])
             .arg(&path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(data.join("log")).unwrap())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(data.join("errors")).unwrap())
             .spawn()
             .unwrap();
-        let server = Server { child, home };
-        until("the server starts", || TcpStream::connect(address).ok());
-        server
+        let mut server = Server { child, home };
+        // Its own word for it, and not a connection to the port: that could
+        // be somebody else's.
+        let started = until("the server starts or ends", || {
+            if server.child.try_wait().unwrap().is_some() {
+                return Some(false);
+            }
+            let log = std::fs::read_to_string(&log).unwrap();
+            log.contains("WireRoost started").then_some(true)
+        });
+        started.then_some(server)
     }
 
     fn bridge(&self, name: &str) -> Bridge {
