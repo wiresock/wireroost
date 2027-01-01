@@ -98,20 +98,31 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # The compiler leaves a process behind that reports to Microsoft. It holds the output of the
-      # step open, and the step then does not end for minutes after the last test.
-      - name: No telemetry of Visual C++
-        shell: pwsh
-        run: |
-          $keys = 'SOFTWARE\Microsoft\VSCommon\17.0\SQM',
-            'SOFTWARE\Wow6432Node\Microsoft\VSCommon\17.0\SQM',
-            'SOFTWARE\Policies\Microsoft\VisualStudio\SQM'
-          foreach ($key in $keys) {
-            New-Item -Path "HKLM:\$key" -Force | Out-Null
-            New-ItemProperty -Path "HKLM:\$key" -Name OptIn -Value 0 -PropertyType DWord -Force | Out-Null
-          }
       - run: cargo clippy -p wireroost-mcp --all-targets --locked -- -D warnings
-      - run: cargo test -p wireroost-mcp --locked
+      # For now: the step did not end after the last test, and this shows what it waits for.
+      - run: cargo test -p wireroost-mcp --locked --no-run
+        timeout-minutes: 5
+      - name: cargo test -p wireroost-mcp --locked
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $test = Start-Process cargo -ArgumentList 'test -p wireroost-mcp --locked' -NoNewWindow -PassThru
+          $null = $test.Handle
+          if (-not $test.WaitForExit(120000)) {
+            Get-CimInstance Win32_Process |
+              Where-Object { $_.CommandLine -match 'wireroost|cargo|vctip' } |
+              Format-List ProcessId, ParentProcessId, Name, CommandLine
+            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+            Test-Path $cdb
+            Get-Process stub-*, wireroost* -ErrorAction SilentlyContinue | ForEach-Object {
+              $_ | Format-List Id, Name, HasExited, StartTime
+              $_.Threads | Format-Table Id, ThreadState, WaitReason
+              if (Test-Path $cdb) { & $cdb -p $_.Id -c '~*k 30; qd' }
+            }
+            taskkill /T /F /PID $test.Id
+            exit 1
+          }
+          exit $test.ExitCode
 
   mcp-binaries:
     name: Release builds
