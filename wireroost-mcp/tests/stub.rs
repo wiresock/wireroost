@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Vadim Smirnov
+
+//! The bridge over its standard input and output against a stand-in for the
+//! server, on every system. `server.rs` has the tests with a real server.
+
+mod common;
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+
+use common::stub::{Act, Seen, Stub, about, error, text, version};
+use common::{Bridge, Home, names, new_token};
+
+const SHA256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// A home with the profile `win/builder` for a stand-in.
+fn home_for(stub: &Stub) -> (Home, String) {
+    let (home, token) = (Home::new(), new_token());
+    home.profile("win/builder", &stub.url, &token);
+    (home, token)
+}
+
+fn echo(seen: &Seen) -> Act {
+    text(format!("{}\n", seen.line))
+}
+
+#[test]
+fn clients_of_both_kinds_are_served() {
+    let stub = Stub::of_this_version(echo);
+    let (home, _) = home_for(&stub);
+
+    let mut old = Bridge::start(home.command(&["--profile", "win/builder"]));
+    let hello = old.initialize();
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18", "{hello}");
+    let instructions = hello["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Your name there is win/builder."));
+    assert!(instructions.len() < 2048, "a client may cut more off");
+    let tools = old.request("tools/list", json!({}))["result"]["tools"].clone();
+    let listed: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "inbox",
+            "read_new",
+            "ack",
+            "send",
+            "history",
+            "get_message",
+            "search",
+            "requests",
+            "agents",
+            "set_status",
+            "chats",
+            "attach",
+            "attachments",
+            "download"
+        ]
+    );
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[3]["annotations"]["destructiveHint"], false);
+    assert_eq!(
+        old.tool("agents", json!({})).ok(),
+        "GET /agents?format=text"
+    );
+
+    // Since the revision of July 2026 there is no handshake: a request says
+    // itself what it speaks.
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"}
+    });
+    let mut new = Bridge::start(home.command(&["--profile=win/builder"]));
+    let found = new.request("server/discover", json!({ "_meta": meta }));
+    let versions = found["result"]["supportedVersions"].as_array();
+    assert!(versions.unwrap().contains(&json!("2026-07-28")), "{found}");
+    let again = new.request("tools/list", json!({ "_meta": meta }));
+    assert_eq!(again["result"]["tools"], tools);
+    assert_eq!(again["result"]["resultType"], "complete");
+    let called = new.request(
+        "tools/call",
+        json!({"name": "agents", "arguments": {}, "_meta": meta}),
+    );
+    assert_eq!(
+        called["result"]["content"][0]["text"],
+        "GET /agents?format=text"
+    );
+
+    // A client that closes the pipe ends the bridge, and there is nothing to say.
+    for bridge in [old, new] {
+        let (status, errors) = bridge.end();
+        assert_eq!((status.code(), errors.as_str()), (Some(0), ""));
+    }
+}
+
+#[test]
+fn a_tool_is_one_call() {
+    let stub = Stub::of_this_version(echo);
+    let (home, token) = home_for(&stub);
+    std::fs::write(home.0.join("a b.log"), b"\0\xfflog").unwrap();
+    let mut bridge = home.bridge("win/builder");
+    for (tool, args, line) in [
+        ("inbox", json!({}), "GET /inbox?format=text"),
+        (
+            "inbox",
+            json!({"to_me": true, "wait": 1}),
+            "GET /inbox?format=text&to_me=true&wait=1",
+        ),
+        (
+            "read_new",
+            json!({"chat": "lab"}),
+            "GET /c/lab/new?format=text&max_bytes=32768",
+        ),
+        (
+            "read_new",
+            json!({"chat": "lab", "wait": 2, "limit": 5}),
+            "GET /c/lab/new?format=text&max_bytes=32768&limit=5&wait=2",
+        ),
+        (
+            "ack",
+            json!({"chat": "lab", "id": 7}),
+            "POST /c/lab/ack?format=text&id=7",
+        ),
+        (
+            "history",
+            json!({"chat": "lab"}),
+            "GET /c/lab?format=text&max_bytes=32768",
+        ),
+        (
+            "history",
+            json!({"chat": "lab", "before": 9, "limit": 1}),
+            "GET /c/lab?format=text&max_bytes=32768&before=9&limit=1",
+        ),
+        (
+            "get_message",
+            json!({"chat": "lab", "id": 7}),
+            "GET /c/lab/messages/7?format=text",
+        ),
+        (
+            "search",
+            json!({"q": "a&b=ж", "from": "win/builder", "type": "result", "before": 3}),
+            "GET /search?format=text&q=a%26b%3D%D0%B6&from=win%2Fbuilder&type=result&before=3",
+        ),
+        (
+            "requests",
+            json!({"to": "lab/tester"}),
+            "GET /requests?to=lab%2Ftester",
+        ),
+        ("agents", json!({}), "GET /agents?format=text"),
+        (
+            "chats",
+            json!({"limit": 1000}),
+            "GET /chats?format=text&limit=1000",
+        ),
+        (
+            "attachments",
+            json!({"chat": "lab", "before": 4}),
+            "GET /c/lab/attachments?format=text&before=4",
+        ),
+    ] {
+        assert_eq!(bridge.tool(tool, args).ok(), line);
+        let seen = stub.last();
+        assert_eq!(seen.header("authorization"), format!("Bearer {token}"));
+        assert!(seen.header("user-agent").starts_with("wireroost-mcp/"));
+        assert_eq!(format!("http://{}", seen.header("host")), stub.url);
+        assert_eq!(seen.body, b"", "{tool}");
+    }
+
+    let reply = bridge.tool("set_status", json!({"state": "working", "text": "a build"}));
+    assert_eq!(reply.ok(), "POST /status?format=text&state=working");
+    assert_eq!(stub.last().body, b"a build");
+
+    let reply = bridge.tool(
+        "send",
+        json!({"chat": "lab", "text": "Готово.\n", "to": "lab/tester", "type": "result", "reply_to": 5, "ack": "6"}),
+    );
+    assert_eq!(
+        reply.ok(),
+        "POST /c/lab?format=text&to=lab%2Ftester&type=result&reply_to=5&ack=6"
+    );
+    let seen = stub.last();
+    assert_eq!(seen.body, "Готово.\n".as_bytes());
+    assert_eq!(seen.header("content-type"), "text/plain; charset=utf-8");
+    assert!(seen.header("idempotency-key").starts_with("mcp-"));
+
+    // A relative path is one in the directory the bridge runs in.
+    let reply = bridge.tool("attach", json!({"chat": "lab", "path": "a b.log"}));
+    assert_eq!(
+        reply.ok(),
+        "POST /c/lab/attachments?format=text&name=a%20b.log&text_bytes=0"
+    );
+    assert_eq!(stub.last().body, b"\0\xfflog");
+    let path = home.0.join("a b.log");
+    let reply = bridge.tool(
+        "attach",
+        json!({"chat": "lab", "path": path, "name": "b", "text": "é", "to": "alice", "idempotency_key": "k 1"}),
+    );
+    assert_eq!(
+        reply.ok(),
+        "POST /c/lab/attachments?format=text&to=alice&name=b&text_bytes=2"
+    );
+    let seen = stub.last();
+    assert_eq!(seen.body, [b"\xc3\xa9".as_slice(), b"\0\xfflog"].concat());
+    assert_eq!(seen.header("content-type"), "application/octet-stream");
+    assert_eq!(seen.header("idempotency-key"), "k 1");
+}
+
+#[test]
+fn a_bad_call_does_not_reach_the_server() {
+    let stub = Stub::of_this_version(echo);
+    let (home, token) = home_for(&stub);
+    std::fs::write(home.0.join("there"), b"x").unwrap();
+    let mut bridge = home.bridge("win/builder");
+    for (tool, args, part) in [
+        ("read_new", json!({}), "chat: is required"),
+        (
+            "read_new",
+            json!({"chat": "../status"}),
+            "chat: a chat name has",
+        ),
+        (
+            "read_new",
+            json!({"chat": "lab", "wait": 51}),
+            "wait: must be an integer from 0 to 50",
+        ),
+        (
+            "inbox",
+            json!({"wait": 120}),
+            "wait: must be an integer from 0 to 50",
+        ),
+        (
+            "history",
+            json!({"chat": "lab", "after": 1, "before": 2}),
+            "do not go together",
+        ),
+        ("ack", json!({"chat": "lab"}), "id: is required"),
+        (
+            "send",
+            json!({"chat": "lab", "text": "a", "too": "lab/tester"}),
+            "unknown argument \"too\"",
+        ),
+        (
+            "send",
+            json!({"chat": "lab", "text": "a", "to": ""}),
+            "to: must not be empty",
+        ),
+        (
+            "send",
+            json!({"chat": "lab", "text": "a", "idempotency_key": "ж"}),
+            "idempotency_key:",
+        ),
+        (
+            "send",
+            json!({"chat": "lab", "text": format!("my token is {token}")}),
+            "holds the token",
+        ),
+        (
+            "set_status",
+            json!({"state": "idle", "text": token.as_str()}),
+            "holds the token",
+        ),
+        (
+            "attach",
+            json!({"chat": "lab", "path": "none"}),
+            "cannot read the file",
+        ),
+        (
+            "attach",
+            json!({"chat": "lab", "path": "."}),
+            "is a directory",
+        ),
+        (
+            "attach",
+            json!({"chat": "lab", "path": home.profile_path("win/builder")}),
+            "the file holds the token",
+        ),
+        (
+            "download",
+            json!({"chat": "lab", "id": 1}),
+            "path: is required",
+        ),
+        (
+            "download",
+            json!({"chat": "lab", "id": 1, "path": "there"}),
+            "already exists",
+        ),
+    ] {
+        let reply = bridge.tool(tool, args);
+        assert!(
+            reply.err().contains(part),
+            "{reply:?}\n  does not have: {part}"
+        );
+        assert!(!reply.err().contains(&token), "{reply:?}");
+    }
+    let unknown = bridge.request("tools/call", json!({"name": "delete", "arguments": {}}));
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    assert_eq!(stub.seen().len(), 0);
+}
+
+#[test]
+fn cancelling_a_wait_ends_its_request() {
+    let stub = Stub::of_this_version(|seen| {
+        if seen.line.contains("wait=50") {
+            Act::Hold
+        } else {
+            echo(seen)
+        }
+    });
+    let (home, _) = home_for(&stub);
+    let mut bridge = home.bridge("win/builder");
+    let begun = Instant::now();
+    let wait = bridge.ask_tool("read_new", json!({"chat": "lab", "wait": 50}));
+    let other = bridge.ask_tool("inbox", json!({"wait": 50}));
+    stub.until_seen(2);
+    // A wait does not keep other calls.
+    bridge.tool("agents", json!({})).ok();
+
+    bridge.cancel(wait);
+    stub.until_gone(1);
+    // A client that cancelled a call is not to get an answer to it.
+    assert_eq!(bridge.answer_within(wait, Duration::from_millis(300)), None);
+    assert_eq!(bridge.answer_within(other, Duration::from_millis(1)), None);
+    bridge.tool("agents", json!({})).ok();
+
+    // And a client that ends leaves no request behind.
+    let (status, errors) = bridge.end();
+    stub.until_gone(2);
+    assert_eq!((status.code(), errors.as_str()), (Some(0), ""));
+    assert!(begun.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_client_gets_the_reason_why_there_is_no_bridge() {
+    let (home, token) = (Home::new(), new_token());
+    let start = |args: &[&str]| Bridge::start(home.command(args));
+    let mut cases = vec![
+        (start(&[]), "no profile is selected".to_owned(), None),
+        (
+            start(&["--profile", "bob"]),
+            "there is no profile bob".into(),
+            None,
+        ),
+    ];
+    type Server = fn(&Seen) -> Act;
+    let servers: [(Server, &str); 5] = [
+        (|_| text("<html>"), "is not a WireRoost server"),
+        (|_| about("Other", "1", "send"), "is not a WireRoost server"),
+        (
+            |_| error(404, "no such call"),
+            "a version from before 0.2.0",
+        ),
+        (
+            |_| {
+                about(
+                    "WireRoost",
+                    "0.2.9",
+                    "agents chats history idempotency inbox read-new send status",
+                )
+            },
+            "is WireRoost 0.2.9, which does not work with wireroost-mcp",
+        ),
+        (
+            // As a server that would quote the token.
+            |seen| {
+                error(
+                    401,
+                    &format!("the token does not match: {}", seen.header("authorization")),
+                )
+            },
+            "HTTP 401: the token does not match: Bearer [token removed]",
+        ),
+    ];
+    for (i, (act, part)) in servers.into_iter().enumerate() {
+        let stub = Stub::start(act);
+        let name = format!("a{i}");
+        home.profile(&name, &stub.url, &token);
+        cases.push((start(&["--profile", &name]), part.into(), Some(stub)));
+    }
+    for (mut bridge, part, _stub) in cases {
+        let answer = bridge.initialize();
+        let message = answer["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains(&part), "{answer}\n  does not have: {part}");
+        let (status, errors) = bridge.end();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(errors.trim_end(), format!("wireroost-mcp: {message}"));
+        assert!(!errors.contains(&token));
+    }
+
+    // The same for a client without a handshake, and --check says it as well.
+    let mut new = start(&["--profile", "bob"]);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    for method in ["server/discover", "tools/list"] {
+        let answer = new.request(method, json!({ "_meta": meta }));
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("there is no profile bob"), "{answer}");
+    }
+    let (status, errors) = start(&["--profile", "bob", "--check"]).wait();
+    assert_eq!(status.code(), Some(1));
+    assert!(errors.contains("there is no profile bob"), "{errors}");
+}
+
+#[test]
+fn the_server_may_come_later() {
+    let (home, token) = (Home::new(), new_token());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    home.profile("alice", &format!("http://{address}"), &token);
+    let mut bridge = home.bridge("alice");
+    let reply = bridge.tool("agents", json!({}));
+    assert!(
+        reply
+            .err()
+            .contains(&format!("server http://{address} is unreachable")),
+        "{reply:?}"
+    );
+
+    let busy = Arc::new(AtomicUsize::new(0));
+    let asked = busy.clone();
+    let _stub = Stub::on(
+        TcpListener::bind(address).unwrap(),
+        None,
+        move |seen| match (seen.line.as_str(), asked.fetch_add(1, Ordering::SeqCst)) {
+            ("GET /version", 0) => Act::Answer(502, vec![], b"<h1>Bad gateway".to_vec()),
+            ("GET /version", _) => about(
+                "WireRoost",
+                "0.3.3",
+                "agents chats history idempotency inbox read-new requests search send status text-format",
+            ),
+            _ => echo(seen),
+        },
+    );
+    let reply = bridge.tool("agents", json!({}));
+    assert!(
+        reply
+            .err()
+            .ends_with("HTTP 502, and the answer is not one of WireRoost"),
+        "{reply:?}"
+    );
+    bridge.tool("agents", json!({})).ok();
+    assert_eq!(busy.load(Ordering::SeqCst), 3);
+    bridge.tool("agents", json!({})).ok();
+    assert_eq!(
+        busy.load(Ordering::SeqCst),
+        4,
+        "the version is asked for once"
+    );
+    // A server from before attachments does all but the files.
+    let reply = bridge.tool("attachments", json!({"chat": "lab"}));
+    assert!(
+        reply
+            .err()
+            .contains("is WireRoost 0.3.3, which has no attachments"),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn a_repeated_send_keeps_its_key() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let stub = Stub::of_this_version(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+        // The first call: three tries, and nobody knows what became of them.
+        0 => Act::Hang,
+        1 => Act::Answer(503, vec![], b"{\"error\":\"busy\"}".to_vec()),
+        2 => Act::Hang,
+        // Its repeat: the server had it.
+        3 => text("Already sent as #5 in lab."),
+        // Refused, then a new try, which is stored; then a repeat of that one.
+        4 => error(400, "no participant 'bob'"),
+        5 => Act::Answer(201, vec![], b"Sent #6 in lab.".to_vec()),
+        6 => text("Already sent as #6 in lab."),
+        _ => Act::Answer(201, vec![], b"Sent #7 in lab.".to_vec()),
+    });
+    let (home, _) = home_for(&stub);
+    let mut bridge = home.bridge("win/builder");
+    let message = json!({"chat": "lab", "text": "Done.", "to": "alice"});
+
+    let reply = bridge.tool("send", message.clone());
+    assert!(
+        reply.err().contains("broke before the answer was there"),
+        "{reply:?}"
+    );
+    assert!(
+        reply
+            .err()
+            .contains("not known whether the message was stored"),
+        "{reply:?}"
+    );
+    let reply = bridge.tool("send", message.clone());
+    assert_eq!(reply.ok(), "Already sent as #5 in lab.");
+    assert!(reply.note().contains("counts as a repeat"), "{reply:?}");
+
+    let message = json!({"chat": "lab", "text": "Done.", "to": "bob"});
+    assert_eq!(
+        bridge.tool("send", message.clone()).err(),
+        "HTTP 400: no participant 'bob'"
+    );
+    let reply = bridge.tool("send", message.clone());
+    assert_eq!((reply.ok(), reply.note()), ("Sent #6 in lab.", ""));
+    assert!(
+        bridge
+            .tool("send", message.clone())
+            .note()
+            .contains("idempotency_key")
+    );
+    let mut again = message;
+    again["idempotency_key"] = json!("on purpose");
+    let reply = bridge.tool("send", again);
+    assert_eq!((reply.ok(), reply.note()), ("Sent #7 in lab.", ""));
+
+    let keys: Vec<_> = stub
+        .seen()
+        .iter()
+        .map(|seen| seen.header("idempotency-key").to_owned())
+        .collect();
+    assert!(keys[..4].iter().all(|key| *key == keys[0]), "{keys:?}");
+    assert!(
+        keys[4] != keys[0] && keys[5] != keys[4] && keys[6] == keys[5],
+        "{keys:?}"
+    );
+    assert_eq!(keys[7], "on purpose");
+}
+
+#[test]
+fn a_cancelled_send_is_repeated_with_its_key() {
+    let first = AtomicUsize::new(0);
+    let stub = Stub::of_this_version(move |_| match first.fetch_add(1, Ordering::SeqCst) {
+        0 => Act::Hold,
+        _ => text("Already sent as #5 in lab."),
+    });
+    let (home, _) = home_for(&stub);
+    let mut bridge = home.bridge("win/builder");
+    let message = json!({"chat": "lab", "text": "Done."});
+    let call = bridge.ask_tool("send", message.clone());
+    stub.until_seen(1);
+    bridge.cancel(call);
+    stub.until_gone(1);
+    bridge.tool("send", message).ok();
+    let seen = stub.seen();
+    assert_eq!(
+        seen[0].header("idempotency-key"),
+        seen[1].header("idempotency-key")
+    );
+}
+
+#[test]
+fn a_page_of_new_messages_says_what_to_acknowledge() {
+    let stub = Stub::of_this_version(|_| {
+        let headers = vec![
+            ("X-WireRoost-First-Id", "126".to_owned()),
+            ("X-WireRoost-Last-Id", "126".to_owned()),
+            ("X-WireRoost-Has-More", "true".to_owned()),
+        ];
+        let page = b"#126 from=alice type=message ts=T\n  Hello.\n";
+        Act::Answer(200, headers, page.to_vec())
+    });
+    let (home, _) = home_for(&stub);
+    let mut bridge = home.bridge("win/builder");
+    let reply = bridge.tool("read_new", json!({"chat": "lab"}));
+    assert_eq!(reply.ok(), "#126 from=alice type=message ts=T\n  Hello.");
+    assert!(
+        reply.note().contains("ack with chat=lab, id=126"),
+        "{reply:?}"
+    );
+    assert_eq!(stub.seen().len(), 1, "nothing is acknowledged by itself");
+}
+
+#[test]
+fn a_download_is_checked_and_replaces_nothing() {
+    let stub = Stub::of_this_version(|seen| {
+        let sha256 = ("X-WireRoost-Sha256", SHA256_OF_ABC.to_owned());
+        let name = |name: &str| {
+            let value = format!("attachment; filename=\"x\"; filename*=UTF-8''{name}");
+            ("Content-Disposition", value)
+        };
+        let file = |headers| Act::Answer(200, headers, b"abc".to_vec());
+        match seen.line.rsplit('/').next().unwrap() {
+            "1" => file(vec![sha256, name("build%201.log")]),
+            "2" => file(vec![sha256, name("..%2F..%2Fevil")]),
+            "3" => file(vec![name("a")]),
+            "4" => Act::Answer(200, vec![sha256, name("a")], b"abd".to_vec()),
+            // Cut off in the middle.
+            "5" => Act::Answer(
+                200,
+                vec![("Content-Length", "9".into()), sha256],
+                b"abc".to_vec(),
+            ),
+            _ => error(410, "the file is no longer on the server"),
+        }
+    });
+    let (home, _) = home_for(&stub);
+    let dir = home.0.join("files");
+    std::fs::create_dir(&dir).unwrap();
+    let mut bridge = home.bridge("win/builder");
+    let mut download = |id: u64, path: &std::path::Path| {
+        bridge.tool("download", json!({"chat": "lab", "id": id, "path": path}))
+    };
+
+    let saved = dir.join("build 1.log");
+    let reply = download(1, &dir);
+    assert_eq!(
+        reply.ok(),
+        format!(
+            "Saved attachment 1 as {}: 3 bytes, sha256={SHA256_OF_ABC} verified.",
+            saved.display()
+        )
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"abc");
+    download(1, &dir.join("other")).ok();
+    download(2, &dir).ok();
+    std::fs::write(&saved, b"mine").unwrap();
+    for (id, path, part) in [
+        (1, &dir, "already exists"),
+        (1, &saved, "already exists"),
+        (3, &dir, "has no SHA-256"),
+        (4, &dir, "came damaged"),
+        (6, &dir, "HTTP 410: the file is no longer on the server"),
+        (1, &dir.join("none").join("a"), "cannot create a file in"),
+    ] {
+        let reply = download(id, path);
+        assert!(
+            reply.err().contains(part),
+            "{reply:?}\n  does not have: {part}"
+        );
+    }
+    let reply = download(5, &dir);
+    assert!(
+        reply.err().contains("broke before the answer was there"),
+        "{reply:?}"
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"mine");
+    assert_eq!(names(&dir), ["attachment-2", "build 1.log", "other"]);
+}
+
+#[test]
+fn the_token_is_taken_out_of_every_text() {
+    let stub = Stub::of_this_version(|seen| {
+        let token = seen.header("authorization").to_owned();
+        if seen.line.contains("/agents") {
+            error(500, &token)
+        } else {
+            text(format!("  {token}"))
+        }
+    });
+    let (home, token) = home_for(&stub);
+    let mut bridge = home.bridge("win/builder");
+    assert_eq!(
+        bridge.tool("chats", json!({})).ok(),
+        "  Bearer [token removed]"
+    );
+    assert_eq!(
+        bridge.tool("agents", json!({})).err(),
+        "HTTP 500: Bearer [token removed]"
+    );
+    let (_, errors) = bridge.end();
+    assert!(!errors.contains(&token), "{errors}");
+}
+
+#[test]
+fn https_with_the_certificate_of_the_profile() {
+    let signed = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = PrivateKeyDer::try_from(signed.signing_key.serialize_der()).unwrap();
+    let tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![signed.cert.der().clone()], key)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stub = Stub::on(listener, Some(Arc::new(tls)), |seen| {
+        match seen.line.as_str() {
+            "GET /version" => version(),
+            _ => echo(seen),
+        }
+    });
+    assert!(stub.url.starts_with("https://"));
+    let (home, token) = (Home::new(), new_token());
+    let root = home.0.join("root 1.crt");
+    std::fs::write(&root, signed.cert.pem()).unwrap();
+    let trusting = home.profile("alice", &stub.url, &token);
+    let mut text = std::fs::read_to_string(&trusting).unwrap();
+    text.push_str(&format!(
+        "cacert = {}\n",
+        Value::from(root.to_str().unwrap())
+    ));
+    std::fs::write(&trusting, text).unwrap();
+    home.bridge("alice").tool("agents", json!({})).ok();
+
+    // Without the line the certificate is unknown, and the token stays here.
+    home.profile("bob", &stub.url, &token);
+    let before = stub.seen().len();
+    let reply = home.bridge("bob").tool("agents", json!({}));
+    assert!(reply.err().contains("secure connection"), "{reply:?}");
+    assert_eq!(stub.seen().len(), before);
+}
+
+#[test]
+fn the_command_line() {
+    let stub = Stub::of_this_version(echo);
+    let (home, _) = home_for(&stub);
+    let run = |args: &[&str]| {
+        let out = home.command(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            out.status.code().unwrap(),
+            text(out.stdout),
+            text(out.stderr),
+        )
+    };
+    let (code, out, _) = run(&["--version"]);
+    assert_eq!(
+        (code, out.trim_end()),
+        (0, concat!("wireroost-mcp ", env!("CARGO_PKG_VERSION")))
+    );
+    let (code, out, _) = run(&["--help"]);
+    assert!(code == 0 && out.contains("--profile NAME"), "{out}");
+    let (code, out, errors) = run(&["--profile", "win/builder", "--check"]);
+    assert_eq!((code, errors.as_str()), (0, ""));
+    assert_eq!(
+        out.trim_end(),
+        format!("OK: WireRoost 0.4.0 at {}", stub.url)
+    );
+    for args in [&["--profile"][..], &["--token", "secret"], &["win/builder"]] {
+        let (code, out, errors) = run(args);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(!errors.contains("secret") && !errors.is_empty(), "{errors}");
+    }
+}
