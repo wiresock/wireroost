@@ -83,15 +83,12 @@ async fn health_is_503_when_the_database_fails() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A database thread that is stuck gets one question, not one from each of
-/// those who ask, and they all get an answer in time.
-#[tokio::test(flavor = "multi_thread")]
-async fn health_of_a_stuck_database_is_bounded() {
-    let (svc, app, dir) = service_with_settings("health-stuck", ROOMY, Duration::ZERO);
+/// Keeps the database thread busy until the sender is used or dropped.
+async fn stuck(app: &App) -> std::sync::mpsc::Sender<()> {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (began, begun) = tokio::sync::oneshot::channel();
     let db = app.db.clone();
-    let job = tokio::spawn(async move {
+    tokio::spawn(async move {
         db.call(move |_| {
             let _ = began.send(());
             let _ = held.recv();
@@ -100,8 +97,20 @@ async fn health_of_a_stuck_database_is_bounded() {
         .await
     });
     begun.await.unwrap();
-    let found = app.look_at_health(Duration::from_millis(20)).await;
-    assert_eq!((found.answers, found.disk), (false, Disk::Ok));
+    release
+}
+
+/// Until an answer of `GET /health` is no longer given again.
+async fn until_asked_anew() {
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+}
+
+/// A database thread that is stuck gets one question, not one from each of
+/// those who ask, and they all get an answer in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_of_a_stuck_database_is_bounded() {
+    let (svc, app, dir) = service_with_settings("health-stuck", ROOMY, Duration::ZERO);
+    let release = stuck(&app).await;
     let before = app.db.queued();
     let started = Instant::now();
     let asked: Vec<_> = (0..20)
@@ -118,10 +127,46 @@ async fn health_of_a_stuck_database_is_bounded() {
         "one wait for all"
     );
     assert_eq!(app.db.queued(), before + 1);
-    release.send(()).unwrap();
-    job.await.unwrap().unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    drop(release);
+    until_asked_anew().await;
     assert_eq!(answer(&svc, bare("GET", "/health")).await.0, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// However long it is stuck and is asked, the question before is still the one
+/// it has: nothing piles up behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_checks_of_a_stuck_database_do_not_pile_up() {
+    let (_, app, dir) = service_with_settings("health-pile", ROOMY, Duration::ZERO);
+    let soon = Duration::from_millis(20);
+    let before = app.db.queued();
+    let release = stuck(&app).await;
+    for _ in 0..3 {
+        let found = app.health(soon).await;
+        assert_eq!((found.answers, found.disk), (false, Disk::Ok));
+        assert_eq!(app.db.queued(), before + 1);
+        until_asked_anew().await;
+    }
+    // The answer that comes during a check is the answer of that check.
+    let waiting = app.clone();
+    let check = tokio::spawn(async move { waiting.health(Duration::from_secs(30)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(release);
+    assert!(check.await.unwrap().answers);
+    assert_eq!(app.db.queued(), before);
+
+    // One that came after the last check is old by the next: here the database
+    // answers, and then it breaks.
+    until_asked_anew().await;
+    let release = stuck(&app).await;
+    assert!(!app.health(soon).await.answers);
+    drop(release);
+    app.db
+        .call(|conn| Ok(conn.execute_batch("DROP TABLE messages")?))
+        .await
+        .unwrap();
+    until_asked_anew().await;
+    assert!(!app.health(Duration::from_secs(30)).await.answers);
     let _ = std::fs::remove_dir_all(dir);
 }
 

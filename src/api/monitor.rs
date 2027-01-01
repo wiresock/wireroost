@@ -11,7 +11,7 @@ const HEALTH_LIMIT: Duration = Duration::from_secs(3);
 
 /// How long an answer of `GET /health` is given again. Anyone may ask, and
 /// the database has one thread: it gets one such question at a time and one
-/// a second at most, however many ask.
+/// a second at most, however many ask and for how long.
 const HEALTH_KEPT: Duration = Duration::from_secs(1);
 
 /// What `GET /health` found.
@@ -21,39 +21,65 @@ pub(super) struct Health {
     pub(super) disk: Disk,
 }
 
-/// The last answer and when it was found. Held while the database is asked.
+/// Held while the database is asked.
 #[derive(Default)]
-pub(super) struct HealthCheck(tokio::sync::Mutex<Option<(Instant, Health)>>);
+pub(super) struct HealthCheck(tokio::sync::Mutex<Checked>);
+
+#[derive(Default)]
+struct Checked {
+    /// The last answer and when it was found.
+    last: Option<(Instant, Health)>,
+    /// A question that the database did not answer in time. It cannot be taken
+    /// back, so the next check waits for this one and does not put another
+    /// behind it: a stuck database would collect them for as long as somebody
+    /// asks, and nobody would be there to read the answers.
+    asked: Option<tokio::task::JoinHandle<Result<Disk, ApiError>>>,
+}
 
 impl AppState {
-    /// Asks the database and the disk, unless that was done a moment ago.
-    async fn health(&self) -> Health {
-        let mut last = self.health.0.lock().await;
-        if let Some((at, health)) = *last
+    /// Asks the database and the disk, unless that was done a moment ago. The
+    /// database gets `limit` to answer.
+    pub(super) async fn health(&self, limit: Duration) -> Health {
+        let mut checked = self.health.0.lock().await;
+        if let Some((at, health)) = checked.last
             && at.elapsed() < HEALTH_KEPT
         {
             return health;
         }
-        let health = self.look_at_health(HEALTH_LIMIT).await;
-        *last = Some((Instant::now(), health));
+        let health = self.look_at_health(&mut checked.asked, limit).await;
+        checked.last = Some((Instant::now(), health));
         health
     }
 
-    pub(super) async fn look_at_health(&self, limit: Duration) -> Health {
-        let storage = self.storage.clone();
-        let asked = self.db.call(move |conn| {
-            db::answers(conn)?;
-            Ok(storage.space(conn)?.disk_state())
-        });
-        match tokio::time::timeout(limit, asked).await {
-            Ok(Ok(disk)) => Health {
+    async fn look_at_health(
+        &self,
+        asked: &mut Option<tokio::task::JoinHandle<Result<Disk, ApiError>>>,
+        limit: Duration,
+    ) -> Health {
+        // One that was answered since then tells how it was at that time.
+        let mut question = match asked.take() {
+            Some(question) if !question.is_finished() => question,
+            _ => {
+                let (db, storage) = (self.db.clone(), self.storage.clone());
+                tokio::spawn(async move {
+                    db.call(move |conn| {
+                        db::answers(conn)?;
+                        Ok(storage.space(conn)?.disk_state())
+                    })
+                    .await
+                })
+            }
+        };
+        match tokio::time::timeout(limit, &mut question).await {
+            Ok(Ok(Ok(disk))) => Health {
                 answers: true,
                 disk,
             },
             // The database thread has said in the log what is wrong.
-            Ok(Err(_)) => self.unhealthy(),
+            Ok(_) => self.unhealthy(),
             Err(_) => {
                 tracing::error!("the database did not answer a health check in time");
+                *asked = Some(question);
                 self.unhealthy()
             }
         }
@@ -79,7 +105,7 @@ pub(super) async fn health(
     // On a task of its own: a client that leaves must not take back a
     // question the database thread already has, and then ask it again.
     let asked = app.clone();
-    let health = tokio::spawn(async move { asked.health().await })
+    let health = tokio::spawn(async move { asked.health(HEALTH_LIMIT).await })
         .await
         .map_err(|_| ApiError::unavailable("could not check the server, try again later"))?;
     let (status, word) = if health.answers {
