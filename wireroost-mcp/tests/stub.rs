@@ -8,8 +8,8 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
 use common::stub::{Act, Seen, Stub, about, error, text, version};
-use common::{Bridge, Home, names, new_token};
+use common::{Bridge, Home, Reply, names, new_token};
 
 const SHA256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -568,6 +568,152 @@ fn a_repeated_send_keeps_its_key() {
         "{keys:?}"
     );
     assert_eq!(keys[7], "on purpose");
+}
+
+/// What a server does with a send, besides noting its key.
+#[derive(Clone, Copy)]
+enum Store {
+    /// Stores the message, or finds the one it has under this key.
+    Well,
+    /// The same, and something on the way back loses the answer.
+    Unseen(u16),
+    /// The same, and the answer does not come.
+    Silent,
+    /// Stores nothing.
+    Refuse(u16),
+}
+
+/// A stand-in that keeps one message per key, as the server does, and takes
+/// the sends the way `script` says; after its end all goes well. Also gives
+/// the keys it has.
+fn keeper(script: Vec<Store>) -> (Stub, Arc<Mutex<Vec<String>>>) {
+    let kept = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (shared, calls) = (kept.clone(), AtomicUsize::new(0));
+    let stub = Stub::of_this_version(move |seen| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let how = script.get(call).copied().unwrap_or(Store::Well);
+        if let Store::Refuse(status) = how {
+            return error(status, "not now");
+        }
+        let key = seen.header("idempotency-key").to_owned();
+        let mut kept = shared.lock().unwrap();
+        let known = kept.contains(&key);
+        if !known {
+            kept.push(key);
+        }
+        match how {
+            Store::Unseen(status) => Act::Answer(status, vec![], b"<h1>Gateway".to_vec()),
+            Store::Silent => Act::Hold,
+            _ if known => text("Already sent."),
+            _ => Act::Answer(201, vec![], b"Sent.".to_vec()),
+        }
+    });
+    (stub, kept)
+}
+
+/// The bridge with such a stand-in, and a message to send with a tool.
+struct Sending {
+    stub: Stub,
+    kept: Arc<Mutex<Vec<String>>>,
+    _home: Home,
+    bridge: Bridge,
+    tool: &'static str,
+    args: Value,
+}
+
+impl Sending {
+    /// Runs `test` with `send` and with `attach`.
+    fn with_both(script: &[Store], test: impl Fn(Sending)) {
+        for tool in ["send", "attach"] {
+            let (stub, kept) = keeper(script.to_vec());
+            let (home, _) = home_for(&stub);
+            let mut args = json!({"chat": "lab", "text": "Done."});
+            if tool == "attach" {
+                let path = home.0.join("build.log");
+                std::fs::write(&path, b"abc").unwrap();
+                args["path"] = json!(path);
+            }
+            let bridge = home.bridge("win/builder");
+            test(Sending {
+                stub,
+                kept,
+                _home: home,
+                bridge,
+                tool,
+                args,
+            });
+        }
+    }
+
+    fn call(&mut self) -> Reply {
+        self.bridge.tool(self.tool, self.args.clone())
+    }
+
+    /// A refused call, which also says what is known about the message.
+    fn refused(&mut self, known: &str) {
+        let reply = self.call();
+        assert!(reply.err().starts_with("HTTP 429: not now"), "{reply:?}");
+        assert!(reply.err().contains(known), "{reply:?}");
+    }
+
+    fn stored_once(&mut self) {
+        assert_eq!(self.call().ok(), "Already sent.");
+        assert_eq!(self.kept.lock().unwrap().len(), 1, "{}", self.tool);
+    }
+}
+
+const UNKNOWN: &str = "not known whether the message was stored";
+
+// A refusal says that this try stored nothing. It says nothing about the
+// tries before it and beside it.
+
+#[test]
+fn a_refused_second_try_keeps_the_key_of_the_first() {
+    use Store::{Refuse, Unseen};
+    Sending::with_both(&[Unseen(503), Refuse(429), Refuse(429)], |mut sending| {
+        // The two tries of one call, and then a repeat of the call.
+        sending.refused(UNKNOWN);
+        sending.refused(UNKNOWN);
+        sending.stored_once();
+    });
+}
+
+#[test]
+fn a_refused_repeat_keeps_the_key_of_a_success() {
+    use Store::{Refuse, Well};
+    Sending::with_both(&[Well, Refuse(429)], |mut sending| {
+        assert_eq!(sending.call().ok(), "Sent.");
+        sending.refused("the server has the message already");
+        sending.stored_once();
+    });
+}
+
+#[test]
+fn a_refused_call_keeps_the_key_of_one_under_way() {
+    use Store::{Refuse, Silent};
+    Sending::with_both(&[Silent, Refuse(429)], |mut sending| {
+        let first = sending.bridge.ask_tool(sending.tool, sending.args.clone());
+        sending.stub.until_seen(1);
+        sending.refused(UNKNOWN);
+        sending.stored_once();
+        // Nor does the key go with the one that never got an answer.
+        sending.bridge.cancel(first);
+        sending.stub.until_gone(1);
+        sending.stored_once();
+    });
+}
+
+#[test]
+fn a_call_that_was_only_refused_leaves_nothing() {
+    use Store::Refuse;
+    Sending::with_both(&[Refuse(429)], |mut sending| {
+        assert_eq!(sending.call().err(), "HTTP 429: not now");
+        let reply = sending.call();
+        assert_eq!((reply.ok(), reply.note()), ("Sent.", ""));
+        let seen = sending.stub.seen();
+        let key = |i: usize| seen[i].header("idempotency-key");
+        assert_ne!(key(0), key(1));
+    });
 }
 
 #[test]

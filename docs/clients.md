@@ -651,9 +651,11 @@ to acknowledge, is a part of its own after that text, in square brackets.
 - **A repeated send is stored once.** When a call of `send` or `attach` fails or gets no answer, the
   agent calls it again with the same arguments. The bridge sends the repeat with the same
   `Idempotency-Key`, and the answer is `Already sent as #ID`. A call counts as a repeat for 10 minutes
-  after one that succeeded, and for a day after one whose outcome is not known. To send the same words
-  again sooner, give a new `idempotency_key`. The bridge remembers this while it runs; an agent whose
-  client may start it anew in between gives a key of its own.
+  after one that succeeded, and for a day after one whose outcome is not known. An error of the server,
+  such as `429`, changes that only when nothing sent with the key can have been stored: not after an
+  earlier try that may have got through, and not while another such call has no answer. To send the
+  same words again sooner, give a new `idempotency_key`. The bridge remembers this while it runs; an
+  agent whose client may start it anew in between gives a key of its own.
 - **Files.** `attach` and `download` work with paths on the machine of the agent, and a relative path
   is one in the directory the client started the bridge in. `download` checks the SHA-256, saves
   nothing that is damaged or cannot be checked, and never writes over anything that is there. It needs

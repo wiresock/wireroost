@@ -301,12 +301,12 @@ impl Api {
         own_key: Option<String>,
     ) -> Result<Sent, String> {
         let path = format!("{path}{}", query.0);
-        let (key, repeat) = match own_key {
+        let (key, turn) = match own_key {
             Some(key) => (key, None),
             None => {
                 let call = crate::files::sha256(&[path.as_bytes(), b"\0", &body].concat());
-                let (key, since) = self.keys().of(&call, Instant::now());
-                (key, Some((call, since)))
+                let turn = Turn::begin(&self.keys, call);
+                (turn.key.clone(), Some(turn))
             }
         };
         let header = HeaderValue::from_str(&key)
@@ -318,51 +318,49 @@ impl Api {
             limit: self.long,
             ..self.get(path)
         };
-        let (result, reached) = self.try_send(call).await;
-        // A key stays when the message may be there, and goes when the server
-        // has said that it is not.
-        let outcome = match &result {
-            Ok(answer) if answer.status.is_success() => Some(true),
-            Ok(answer) if settled(answer.status) => Some(false),
-            _ => None,
+        // When the call is cancelled here, the turn ends as `Unknown`.
+        let tries = self.try_send(call).await;
+        let since = turn.as_ref().and_then(|turn| turn.since);
+        let known = match turn {
+            Some(turn) => turn.end(tries.fate),
+            None => tries.fate,
         };
-        let since = repeat.and_then(|(call, since)| {
-            if let Some(stored) = outcome {
-                self.keys().settle(&call, stored, Instant::now());
+        let error = match tries.last {
+            Ok(answer) if answer.status.is_success() => {
+                return Ok(Sent {
+                    // 200: the server had the message already. 201: it is new.
+                    repeat_of: since.filter(|_| answer.status == StatusCode::OK),
+                    answer,
+                });
             }
-            since
-        });
-        match result {
-            Ok(answer) if answer.status.is_success() => Ok(Sent {
-                // 200: the server had the message already. 201: it is new.
-                repeat_of: since.filter(|_| answer.status == StatusCode::OK),
-                answer,
-            }),
-            Ok(answer) if outcome.is_some() => Err(refusal(&answer)),
-            other => {
-                let error = other.map_or_else(|e| e.to_string(), |answer| refusal(&answer));
-                if !reached {
-                    return Err(format!(
-                        "{error}. The message was not sent: call the tool again later"
-                    ));
-                }
-                Err(format!(
-                    "{error}. It is not known whether the message was stored. Call the tool again with the same arguments: it repeats the message under the same key, and the server stores it once"
-                ))
+            Ok(answer) => refusal(&answer),
+            Err(Failure::NotSent(e)) if known == Fate::Absent => {
+                return Err(format!(
+                    "{e}. The message was not sent: call the tool again later"
+                ));
             }
-        }
+            Err(e) => e.to_string(),
+        };
+        Err(match known {
+            Fate::Absent => error,
+            Fate::Stored => format!(
+                "{error}. But the server has the message already: an earlier call with the same arguments stored it"
+            ),
+            Fate::Unknown => format!(
+                "{error}. It is not known whether the message was stored. Call the tool again with the same arguments: it repeats the message under the same key, and the server stores it once"
+            ),
+        })
     }
 
     /// Tries a send again when the server was not reached or is busy, always
-    /// with the same key and within the time of one call. Also tells whether
-    /// the server may have seen any of the tries.
-    async fn try_send(&self, call: Call) -> (Result<Answer, Failure>, bool) {
+    /// with the same key and within the time of one call.
+    async fn try_send(&self, call: Call) -> Tries {
         let end = Instant::now() + call.limit;
         let mut tried = 0;
-        let mut reached = false;
+        let mut fate = Fate::Absent;
         loop {
             let limit = end.saturating_duration_since(Instant::now());
-            let result = self
+            let last = self
                 .client
                 .call(Call {
                     limit,
@@ -370,20 +368,16 @@ impl Api {
                 })
                 .await;
             tried += 1;
-            reached |= !matches!(result, Err(Failure::NotSent(_)));
-            let again = match &result {
+            fate = fate.max(Fate::of(&last));
+            let again = match &last {
                 Ok(answer) => matches!(answer.status.as_u16(), 502..=504),
                 Err(_) => true,
             };
             if !again || tried == TRIES || Instant::now() + PAUSE >= end {
-                return (result, reached);
+                return Tries { last, fate };
             }
             sleep(PAUSE).await;
         }
-    }
-
-    fn keys(&self) -> std::sync::MutexGuard<'_, Keys> {
-        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -395,8 +389,38 @@ pub struct Sent {
     pub repeat_of: Option<Duration>,
 }
 
-/// Whether the server has said for certain that it did not store a message.
-fn settled(status: StatusCode) -> bool {
+/// What came of the tries of one send.
+struct Tries {
+    last: Result<Answer, Failure>,
+    /// After all of them: a refusal of the last one takes back nothing that an
+    /// earlier one may have done.
+    fate: Fate,
+}
+
+/// What is known about a message on the server. The greater one wins: one
+/// call that stored it makes up for all that did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Fate {
+    /// Nothing that was tried can have stored it.
+    Absent,
+    Unknown,
+    Stored,
+}
+
+impl Fate {
+    /// What one try says about the message.
+    fn of(result: &Result<Answer, Failure>) -> Fate {
+        match result {
+            Ok(answer) if answer.status.is_success() => Fate::Stored,
+            Ok(answer) if refused(answer.status) => Fate::Absent,
+            Err(Failure::NotSent(_)) => Fate::Absent,
+            _ => Fate::Unknown,
+        }
+    }
+}
+
+/// Whether the server has said for certain that this try stored nothing.
+fn refused(status: StatusCode) -> bool {
     status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::INSUFFICIENT_STORAGE
 }
@@ -409,45 +433,130 @@ fn settled(status: StatusCode) -> bool {
 /// call with the same ones gets the key of the first. When that one is known
 /// to have been stored, this holds for a few minutes only, since the same
 /// words an hour later are a new message.
+///
+/// A key goes early only when no call with it can have stored the message:
+/// every one of them has ended, and every one was refused. It never goes
+/// while a call with it is under way, so a call always ends on the key it
+/// began with.
 #[derive(Default)]
 struct Keys(HashMap<String, Key>);
 
 struct Key {
     key: String,
     since: Instant,
-    /// Since when it is known that the message was stored.
-    stored: Option<Instant>,
+    /// The calls with it that have not ended.
+    under_way: usize,
+    /// What the calls that have ended say about the message.
+    fate: Fate,
+    /// When a call last ended without a success. Its agent is not through
+    /// with the message and repeats the call.
+    failed: Option<Instant>,
+    /// When it goes, if no call is under way then.
+    until: Instant,
 }
 
 impl Keys {
-    /// The key for a call, and how long ago the same call was made before.
-    fn of(&mut self, call: &str, now: Instant) -> (String, Option<Duration>) {
-        self.0.retain(|_, k| match k.stored {
-            Some(stored) => now.duration_since(stored) < REPEAT_WINDOW,
-            None => now.duration_since(k.since) < UNKNOWN_WINDOW,
-        });
-        if let Some(k) = self.0.get(call) {
+    fn begin(&mut self, call: &str, now: Instant) -> (String, Option<Duration>) {
+        self.0.retain(|_, k| k.under_way > 0 || now < k.until);
+        if let Some(k) = self.0.get_mut(call) {
+            k.under_way += 1;
             return (k.key.clone(), Some(now.duration_since(k.since)));
         }
         let key = format!("mcp-{}", Uuid::new_v4().simple());
-        self.0.insert(
-            call.to_owned(),
-            Key {
-                key: key.clone(),
-                since: now,
-                stored: None,
-            },
-        );
+        let new = Key {
+            key: key.clone(),
+            since: now,
+            under_way: 1,
+            fate: Fate::Absent,
+            failed: None,
+            until: now,
+        };
+        self.0.insert(call.to_owned(), new);
         (key, None)
     }
 
-    fn settle(&mut self, call: &str, stored: bool, now: Instant) {
-        if !stored {
-            self.0.remove(call);
-        } else if let Some(k) = self.0.get_mut(call) {
-            k.stored.get_or_insert(now);
+    /// Ends a call that began at `begun`, and gives what is known about the
+    /// message now.
+    fn end(&mut self, call: &str, begun: Instant, fate: Fate, now: Instant) -> Fate {
+        let Some(k) = self.0.get_mut(call) else {
+            return fate;
+        };
+        k.under_way -= 1;
+        let first = k.fate != Fate::Stored;
+        k.fate = k.fate.max(fate);
+        let window = match fate {
+            Fate::Unknown => UNKNOWN_WINDOW,
+            _ => REPEAT_WINDOW,
+        };
+        match (fate, k.failed) {
+            // Counted from the first success, not from every repeat of it.
+            (Fate::Stored, None) if !first => {}
+            // The repeat that a failed call asked for.
+            (Fate::Stored, Some(at)) if at < begun => {
+                k.failed = None;
+                k.until = now + window;
+            }
+            // Not for a call that ran beside this one: its repeat is to come.
+            (Fate::Stored, _) => k.until = k.until.max(now + window),
+            (Fate::Unknown | Fate::Absent, _) => {
+                k.failed = Some(now);
+                k.until = k.until.max(now + window);
+            }
+        }
+        match (k.fate, k.under_way) {
+            (Fate::Absent, 0) => {
+                self.0.remove(call);
+                Fate::Absent
+            }
+            // The other call may be storing it right now.
+            (Fate::Absent, _) => Fate::Unknown,
+            (fate, _) => fate,
         }
     }
+}
+
+/// One call with a key of `Keys`. When it is dropped before its end, because
+/// the client cancelled the call, nobody knows what came of it.
+struct Turn<'a> {
+    keys: &'a Mutex<Keys>,
+    call: String,
+    key: String,
+    begun: Instant,
+    /// How long before this one the first call with the key was made.
+    since: Option<Duration>,
+    ended: bool,
+}
+
+impl<'a> Turn<'a> {
+    fn begin(keys: &'a Mutex<Keys>, call: String) -> Turn<'a> {
+        let begun = Instant::now();
+        let (key, since) = locked(keys).begin(&call, begun);
+        Turn {
+            keys,
+            call,
+            key,
+            begun,
+            since,
+            ended: false,
+        }
+    }
+
+    fn end(mut self, fate: Fate) -> Fate {
+        self.ended = true;
+        locked(self.keys).end(&self.call, self.begun, fate, Instant::now())
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            locked(self.keys).end(&self.call, self.begun, Fate::Unknown, Instant::now());
+        }
+    }
+}
+
+fn locked(keys: &Mutex<Keys>) -> std::sync::MutexGuard<'_, Keys> {
+    keys.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn content_type(kind: &'static str) -> (HeaderName, HeaderValue) {
@@ -482,45 +591,124 @@ mod tests {
         assert_eq!(Query::default().0, "");
     }
 
+    fn begin<'a>(keys: &'a Mutex<Keys>, call: &str) -> Turn<'a> {
+        Turn::begin(keys, call.to_owned())
+    }
+
+    /// A call from its beginning to its end, for the tests of the keys.
+    fn whole(keys: &Mutex<Keys>, call: &str, fate: Fate) -> (String, Option<Duration>, Fate) {
+        let turn = begin(keys, call);
+        let (key, since) = (turn.key.clone(), turn.since);
+        (key, since, turn.end(fate))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_repeated_call_gets_the_key_of_the_first() {
-        let mut keys = Keys::default();
-        let later = |k: &mut Keys, call: &str| k.of(call, Instant::now());
-        let (first, since) = later(&mut keys, "a");
+        let keys = Mutex::default();
+        let (first, since, _) = whole(&keys, "a", Fate::Unknown);
         assert_eq!(since, None);
-        assert_ne!(later(&mut keys, "b").0, first);
+        assert_ne!(whole(&keys, "b", Fate::Unknown).0, first);
 
         // Nobody knows what became of it: hours later it is still a repeat.
-        sleep(Duration::from_secs(3600)).await;
-        let (again, since) = later(&mut keys, "a");
+        let hour = Duration::from_secs(3600);
+        sleep(hour).await;
         assert_eq!(
-            (again, since),
-            (first.clone(), Some(Duration::from_secs(3600)))
+            whole(&keys, "a", Fate::Stored),
+            (first.clone(), Some(hour), Fate::Stored)
         );
 
         // Stored: a repeat for some minutes, counted from the first success.
-        keys.settle("a", true, Instant::now());
         sleep(REPEAT_WINDOW / 2).await;
-        assert_eq!(later(&mut keys, "a").0, first);
-        keys.settle("a", true, Instant::now());
+        assert_eq!(whole(&keys, "a", Fate::Stored).0, first);
         sleep(REPEAT_WINDOW / 2).await;
-        let (second, since) = later(&mut keys, "a");
+        let (second, since, _) = whole(&keys, "a", Fate::Stored);
         assert_ne!(second, first);
         assert_eq!(since, None);
 
-        // Refused: the next one is a new try.
-        keys.settle("a", false, Instant::now());
-        assert_eq!(later(&mut keys, "a").1, None);
+        // A repeat of it that failed is to be repeated, and that takes time.
+        sleep(REPEAT_WINDOW / 2).await;
+        assert_eq!(whole(&keys, "a", Fate::Absent).0, second);
+        sleep(REPEAT_WINDOW * 3 / 4).await;
+        assert_eq!(
+            whole(&keys, "a", Fate::Unknown),
+            (second.clone(), Some(REPEAT_WINDOW * 5 / 4), Fate::Stored)
+        );
+        sleep(UNKNOWN_WINDOW - hour).await;
+        assert_eq!(whole(&keys, "a", Fate::Stored).0, second);
+        sleep(REPEAT_WINDOW).await;
+        assert_eq!(whole(&keys, "a", Fate::Stored).1, None);
+
+        // A success is no repeat of a call that failed while it ran.
+        let (good, bad) = (begin(&keys, "c"), begin(&keys, "c"));
+        let third = bad.key.clone();
+        bad.end(Fate::Unknown);
+        sleep(PAUSE).await;
+        good.end(Fate::Stored);
+        sleep(hour).await;
+        assert_eq!(whole(&keys, "c", Fate::Stored).0, third);
+        sleep(REPEAT_WINDOW).await;
+        assert_ne!(whole(&keys, "c", Fate::Stored).0, third);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_goes_early_only_when_nothing_can_be_stored() {
+        use Fate::{Absent, Stored, Unknown};
+        let keys = Mutex::default();
+        let begin = || begin(&keys, "a");
+
+        // Refused, and nothing else: the next one is a new message.
+        let (refused, _, known) = whole(&keys, "a", Absent);
+        assert_eq!(known, Absent);
+        let turn = begin();
+        assert_ne!(turn.key, refused);
+        assert_eq!(turn.since, None);
+
+        // Refused beside one that is under way.
+        let first = turn.key.clone();
+        assert_eq!(whole(&keys, "a", Absent).2, Unknown);
+        let other = begin();
+        assert_eq!(other.key, first);
+        // Longer than any window, and nothing has ended well.
+        sleep(UNKNOWN_WINDOW * 2).await;
+        assert_eq!(begin().key, first);
+        drop(other);
+        assert_eq!(turn.end(Absent), Unknown, "one was dropped");
+        assert_eq!(whole(&keys, "a", Stored), {
+            (first.clone(), Some(UNKNOWN_WINDOW * 2), Stored)
+        });
+        // And refused after the success.
+        assert_eq!(whole(&keys, "a", Absent).2, Stored);
+        assert_eq!(begin().key, first);
+
+        // All that are under way are refused: only the last one ends it.
+        let pair = [(); 2].map(|()| super::tests::begin(&keys, "b"));
+        let key = pair[0].key.clone();
+        assert_eq!(pair.map(|turn| turn.end(Absent)), [Unknown, Absent]);
+        assert_ne!(whole(&keys, "b", Absent).0, key);
+        assert!(!locked(&keys).0.contains_key("b"));
     }
 
     #[test]
-    fn what_says_that_nothing_was_stored() {
+    fn what_a_try_says_about_the_message() {
+        let answer = |code: u16| {
+            Ok(Answer {
+                status: StatusCode::from_u16(code).unwrap(),
+                headers: Default::default(),
+                body: Bytes::new(),
+            })
+        };
         for code in [400, 401, 403, 404, 409, 413, 429, 507] {
-            assert!(settled(StatusCode::from_u16(code).unwrap()), "{code}");
+            assert_eq!(Fate::of(&answer(code)), Fate::Absent, "{code}");
         }
-        for code in [408, 500, 502, 503, 504] {
-            assert!(!settled(StatusCode::from_u16(code).unwrap()), "{code}");
+        for code in [302, 408, 500, 502, 503, 504] {
+            assert_eq!(Fate::of(&answer(code)), Fate::Unknown, "{code}");
         }
+        for code in [200, 201] {
+            assert_eq!(Fate::of(&answer(code)), Fate::Stored, "{code}");
+        }
+        let failure = |f: fn(String) -> Failure| Fate::of(&Err(f(String::new())));
+        assert_eq!(failure(Failure::NotSent), Fate::Absent);
+        assert_eq!(failure(Failure::NoAnswer), Fate::Unknown);
     }
 
     #[test]

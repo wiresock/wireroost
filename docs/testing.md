@@ -355,7 +355,8 @@ and output:
   SHA-256, and a name that is taken; signals. `WIREROOST_BIN` names another server to test with.
 - `wireroost-mcp/tests/stub.rs` with a stand-in for the server: clients of the protocol before and
   since July 2026, the request each tool makes, arguments that are refused before any request, a
-  broken connection and the key of the repeat, servers that are too old, something else, or come
+  broken connection and the key of the repeat, also when a try after it, a repeat or a call beside it
+  is refused, servers that are too old, something else, or come
   later, a damaged, a cut and a nameless file, the token in an answer, and HTTPS with `cacert`.
 
 CI runs them on Linux and macOS. The server does not run on Windows, so there CI runs all but
