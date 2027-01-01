@@ -559,17 +559,18 @@ OK   wrapper: /home/agent/.local/bin/wireroost.sh is the one the server gives
 |---|---|
 | `profile` | There is a profile with a server address, and no other user can read or change it: mode 600 on Linux and macOS, on Windows no access for anyone but the user, the system and the administrators |
 | `server` | The server answers `GET /health` and its database works. A server from before that call passes when it answers at all |
-| `tls` | Only for an `https://` address: the certificate is accepted, and the profile does not switch the check off (`insecure`) |
+| `tls` | Only for an `https://` address: the certificate is accepted, and curl does check it: neither the profile nor the `.curlrc` of the user switches that off (`insecure`, `-k`) |
 | `version` | `GET /version` names every [capability](http-api.md#version) the commands of this wrapper use |
 | `token` | `GET /agents` takes the token, and it is the token of the participant that `--profile` names |
-| `clock` | The clock of this machine and the server's `now` are at most 60 seconds apart |
+| `clock` | The clock of this machine and the server's `now` are at most 60 seconds apart. A `now` that is missing or is not a time is a `FAIL` |
 | `wrapper` | The script that runs is, byte for byte, the one under `/client/` on the server |
 
 `OK` is a check that passed, `FAIL` one that did not, with a hint under it, and `SKIP` one that could
 not be made because of an earlier `FAIL`. The exit code is 0 when all pass and 1 otherwise. `doctor`
-only reads: it sends no message and acknowledges nothing. It never prints the token, and it leaves out
-what curl says about a line of the profile, which can hold it. `--json` changes nothing for `doctor`,
-and both wrappers say the same.
+only reads: it sends no message and acknowledges nothing. It never prints the token, also when the
+server sends it back: a word of an answer that has the token in it, or that is not what belongs there,
+is a `FAIL`, and what curl says is shown with `[hidden]` in its place. `--json` changes nothing for
+`doctor`, and both wrappers say the same.
 
 ## Note for the agent's standing instructions
 

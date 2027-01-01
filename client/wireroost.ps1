@@ -874,16 +874,20 @@ function Join-Query([string[]]$parts) {
 }
 
 # A time as the server writes it (2027-01-31T08:15:00Z), or the time now, in
-# seconds since 1970; $null for what is not such a time.
+# seconds since 1970; $null for what is not such a time or for a day that does
+# not exist.
 function Get-Epoch([string]$time) {
     $at = [DateTime]::UtcNow
     if ($time -cne 'now') {
         $invariant = [Globalization.CultureInfo]::InvariantCulture
         $style = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
         $at = [DateTime]::MinValue
+        # Newer versions of .NET take 24:00:00 for the end of the day.
+        if ($time -cmatch 'T24') { return $null }
         if (-not [DateTime]::TryParseExact($time, 'yyyy-MM-ddTHH:mm:ssZ', $invariant, $style, [ref]$at)) { return $null }
     }
     $start = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    if ($at -lt $start) { return $null }
     return [int64][Math]::Floor(($at - $start).TotalSeconds)
 }
 
@@ -1402,17 +1406,34 @@ switch -CaseSensitive ($cmd) {
         Show-Answer
     }
     # doctor: what an agent's machine needs to work with the server, one check
-    # after another, in the words of wireroost.sh. Nothing of the token is
-    # printed: what curl says about a profile it does not like can quote a line
-    # of it, so its messages go to a file, and only the last one about the
-    # connection is taken from there.
+    # after another, in the words of wireroost.sh. The token is never printed.
+    # What curl says about a profile it does not like can quote a line of it, so
+    # its messages go to a file, and only the last one about the connection is
+    # taken from there. What answers at the address has been sent the token and
+    # may send it back, so a word of an answer is printed only in the form it has
+    # to have, and never with the token in it. At the end every line goes through
+    # Hide-Secrets.
     'doctor' {
         $script:failed = $false
+        # What Hide-Secrets takes out: the token of the profile, and a user name
+        # and password in the address. Shorter than 8 characters it is no secret,
+        # and taking it out would only spoil the words around it.
+        $script:secrets = @()
+        if ($regular) {
+            foreach ($line in ([System.IO.File]::ReadAllText($cfgPath, $utf8) -split "`n")) {
+                if ($line -match 'bearer["=: \t]+([^" \t\r]{8,})') { $script:secrets += $Matches[1] }
+            }
+        }
+        if ($base -match '\A[a-z]+://([^/?#]+)@') { $script:secrets += $Matches[1] }
+        function Hide-Secrets([string]$text) {
+            foreach ($one in $script:secrets) { $text = $text.Replace($one, '[hidden]') }
+            return $text
+        }
         # Each of these prints the line of one check.
-        function Write-Pass([string]$check, [string]$text) { Write-Lines @("OK   ${check}: $text") }
+        function Write-Pass([string]$check, [string]$text) { Write-Lines @("OK   ${check}: $(Hide-Secrets $text)") }
         function Write-Fail([string]$check, [string]$text, [string]$hint) {
             $script:failed = $true
-            Write-Lines @("FAIL ${check}: $text", "     $hint")
+            Write-Lines @("FAIL ${check}: $(Hide-Secrets $text)", "     $(Hide-Secrets $hint)")
         }
         function Write-Skip([string]$why, [string[]]$checks) {
             foreach ($check in $checks) { Write-Lines @("SKIP ${check}: $why") }
@@ -1422,21 +1443,39 @@ switch -CaseSensitive ($cmd) {
             Stop-With 0
         }
         # One request. Its messages are not printed: the line of the check says
-        # what is wrong. $script:took is then 0 when curl has checked the
-        # certificate of the server and found it good.
-        function Invoke-Ask([string]$path) {
-            $null = Invoke-Call 'GET' $path @('-w', '%{http_code} %{ssl_verify_result} %{num_connects}')
+        # what is wrong.
+        function Invoke-Ask([string]$path, [string[]]$extra) {
+            $null = Invoke-Call 'GET' $path $extra
             $script:answer = ''
             if ($script:curlCode -eq 0) { $script:answer = Get-Body }
             $script:got = "$($script:curlCode) $($script:httpCode)"
         }
-        # The error message of curl, without what may not be printed.
+        # The error message of curl, without what may not be printed. A long
+        # hexadecimal number looks like a token, maybe one that is not in the
+        # profile itself or that curl has cut short.
         function Get-Said {
             $said = ''
             foreach ($line in ([System.IO.File]::ReadAllText($script:curlLog, $utf8) -split "`n")) {
                 if ($line -cmatch '\Acurl: \([0-9]*\) (.*)') { $said = $Matches[1] -creplace '[^\x20-\x7E]', '' }
             }
-            return $said
+            return $said -creplace '[0-9A-Fa-f]{32,}', '[hidden]'
+        }
+        # Whether curl takes any certificate from the server. The option for that
+        # can be in the profile, in a file that the profile names or in the
+        # .curlrc of the user, under more than one name, and what curl reports
+        # about the certificate (ssl_verify_result) is no proof: with Schannel on
+        # Windows it is 0 also when nobody looked at it. So curl is asked to check
+        # it against a file of certificates that cannot be there: it fails then,
+        # unless it does not check. With ca-native some versions have a second
+        # source of certificates, and others do not know the option (code 2).
+        # $true when nothing is checked, $false when it is, $null when that is not
+        # clear.
+        function Test-Unchecked {
+            Invoke-Ask '/health' @('--cacert', "$tmpOut/none")
+            if ($script:curlCode -eq 0) { Invoke-Ask '/health' @('--cacert', "$tmpOut/none", '--no-ca-native') }
+            if ($script:curlCode -in @(0, 2)) { return $true }
+            if ($script:curlCode -in @(51, 60, 77)) { return $false }
+            return $null
         }
         # The answer, or its absence, is not one of those expected.
         function Write-Odd([string]$check) {
@@ -1444,11 +1483,18 @@ switch -CaseSensitive ($cmd) {
             if ($script:curlCode -ne 0) { $what = "no answer, curl code $($script:curlCode)" }
             Write-Fail $check "the server did not answer as it should ($what)" 'Run doctor again. If it stays so, whoever runs the server finds more in its log.'
         }
-        # A word of the JSON answer. In a text of somebody the quotes are escaped,
-        # so it does not look like a field.
+        # A word of the JSON answer; '' when it is not there, has another form than
+        # that field has, or has the token in it. In a text of somebody the quotes
+        # are escaped, so it does not look like a field.
         function Get-Field([string]$name) {
-            if ($script:answer -cmatch ('(?s).*[{,]"' + $name + '":"([A-Za-z0-9.+/:-]*)"')) { return $Matches[1] }
-            return ''
+            if ($script:answer -cnotmatch ('(?s).*[{,]"' + $name + '":"([A-Za-z0-9.+/:-]*)"')) { return '' }
+            $value = $Matches[1]
+            $form = ''
+            if ($name -ceq 'disk') { $form = '\A(ok|low|full)\z' }
+            elseif ($name -ceq 'version') { $form = '\A(?=.{1,32}\z)[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?\z' }
+            elseif ($name -ceq 'you') { $form = '\A[a-z0-9-]{1,64}(/[a-z0-9-]{1,64})?\z' }
+            if ($value -cnotmatch $form -or (Hide-Secrets $value) -cne $value -or $value -cmatch '[0-9A-Fa-f]{64}') { return '' }
+            return $value
         }
         $setup = 'run the setup command that wireroost add printed for this participant again'
 
@@ -1458,12 +1504,18 @@ switch -CaseSensitive ($cmd) {
             Stop-Doctor
         }
         $close = "chmod 600 `"$cfg`""
-        if ($env:OS -eq 'Windows_NT') { $close = "icacls `"$cfg`" /inheritance:r /grant:r `"`${env:USERNAME}:F`"" }
+        if ($env:OS -eq 'Windows_NT') {
+            # Two calls: the first takes away what was granted to somebody by name,
+            # which /inheritance:r and /grant:r leave alone. The user by number: a
+            # name can also be that of the computer.
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $close = "icacls `"$cfg`" /reset, then icacls `"$cfg`" /inheritance:r /grant:r `"*${user}:F`""
+        }
         try { $others = Get-OtherReaders $cfgPath } catch { $others = 'its permissions could not be read' }
         if (-not $others) {
             Write-Pass 'profile' "$cfg, which only its owner can read"
         } else {
-            Write-Fail 'profile' "other users of this machine may read or change $cfg, and the token is in it ($others)" "Close it: $close. If somebody may have read it, ask the owner of the server for a new token."
+            Write-Fail 'profile' "other users of this machine may read or change $cfg, and the token is in it ($others)" "Close it: $close, and run doctor again. If somebody may have read it, ask the owner of the server for a new token."
         }
 
         $script:curlLog = $tmpIn
@@ -1477,7 +1529,8 @@ switch -CaseSensitive ($cmd) {
             $http = $script:httpCode
             if ($http -ceq '200' -and $line -cmatch '\A\{.*"status":"ok"') {
                 $reached = $true
-                Write-Pass 'server' "$base works, disk $(Get-Field 'disk')"
+                $disk = Get-Field 'disk'
+                if ($disk) { Write-Pass 'server' "$base works, disk $disk" } else { Write-Odd 'server' }
             } elseif ($http -ceq '503' -and $line -cmatch '\A\{.*"status":"unavailable"') {
                 $reached = $true
                 Write-Fail 'server' "$base answers, but its database does not (HTTP 503)" 'Whoever runs the server finds the reason in its log.'
@@ -1514,10 +1567,13 @@ switch -CaseSensitive ($cmd) {
             Stop-Doctor
         }
         if ($tls.Count -gt 0) {
-            if ($script:took -ceq '0') {
-                Write-Pass 'tls' 'the certificate of the server is accepted'
+            $unchecked = Test-Unchecked
+            if ($null -eq $unchecked) {
+                Write-Fail 'tls' "it is not clear whether the certificate of the server is checked (curl code $($script:curlCode))" 'Run doctor again. If it stays so, look for the line insecure (or -k) in the profile and in the .curlrc of this user.'
+            } elseif ($unchecked) {
+                Write-Fail 'tls' 'the certificate of the server is not checked: the profile or the .curlrc of this user switches that off' 'Take the line insecure (or -k) out of it and name the root certificate in the profile: cacert = "/path/to/root.crt".'
             } else {
-                Write-Fail 'tls' 'the certificate of the server is not checked: the profile switches that off' 'Take the line insecure out of the profile and name the root certificate there: cacert = "/path/to/root.crt".'
+                Write-Pass 'tls' 'the certificate of the server is checked and accepted'
             }
         }
 
@@ -1543,10 +1599,10 @@ switch -CaseSensitive ($cmd) {
         $began = Get-Epoch 'now'
         Invoke-Ask '/agents'
         $ended = Get-Epoch 'now'
-        $now = ''
+        $now = ''; $you = ''
         if ($script:got -ceq '0 200') {
             $now = Get-Field 'now'; $you = Get-Field 'you'
-            if (-not $now -or -not $you) { Write-Odd 'token' }
+            if (-not $you) { Write-Odd 'token' }
             elseif ($haveProfile -and $you -cne $profileName) {
                 Write-Fail 'token' "the server takes it, but it is the token of $you and not of $profileName" "Two profiles were mixed up: $setup."
             } else { Write-Pass 'token' "the server knows it as $you" }
@@ -1560,9 +1616,12 @@ switch -CaseSensitive ($cmd) {
 
         # Apart by less than the request took, or by a second, is not apart: the
         # server gives whole seconds.
-        $epoch = Get-Epoch $now
-        if ($null -eq $epoch) {
+        $epoch = $null
+        if ($now -cne 'now') { $epoch = Get-Epoch $now }
+        if (-not $you) {
             Write-Skip 'needs the time of the server, which comes with an accepted token' @('clock')
+        } elseif ($null -eq $epoch) {
+            Write-Fail 'clock' 'the server does not say what time it has' 'Its answer has no time in it that can be read. Check what is between this machine and the server, and update the server.'
         } else {
             $apart = 0; $way = ''
             if ($epoch -gt $ended) { $apart = $epoch - $ended; $way = 'behind' }
@@ -1580,7 +1639,7 @@ switch -CaseSensitive ($cmd) {
         if ($script:got -cne '0 200') { Write-Odd 'wrapper' }
         elseif (-not $own -or -not (Test-Path -LiteralPath $own -PathType Leaf)) {
             Write-Fail 'wrapper' 'this script was not started from a file, so there is nothing to compare' 'Call the installed wrapper by its path.'
-        } elseif ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($own)) -ceq [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($tmpOut))) {
+        } elseif ([string]::Equals([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($own)), [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($tmpOut)), [StringComparison]::Ordinal)) {
             Write-Pass 'wrapper' "$own is the one the server gives"
         } else {
             Write-Fail 'wrapper' "$own is not the one the server gives" "Replace it: $curl -fsS -o `"$own`" $base/client/wireroost.ps1, or $setup."

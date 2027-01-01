@@ -5564,7 +5564,8 @@ def doctor_said(out):
           "clock and the wrapper, a line for each with a hint under a FAIL, exit code 0 when all pass and 1 "
           "otherwise: a good profile, one that others can read, no profile, a token nobody has and one of somebody "
           "else, a server that is unreachable, silent, older or not WireRoost, a certificate that is not trusted, a "
-          "clock that is wrong and a changed wrapper; the token is never printed")
+          "clock that is wrong and a changed wrapper; the token is never printed, also when the server sends it "
+          "back, and a check of the certificate that is switched off is found wherever curl reads that")
 def e_wrapper_doctor(srv, w):
     me = "mac/reviewer"
     url = f"http://127.0.0.1:{srv.port}"
@@ -5614,6 +5615,7 @@ def e_wrapper_doctor(srv, w):
         write(mode=mode)
         found, text = doctor()
         assert found == results(ok=ALL[1:], fail=ALL[:1]) and f'chmod 600 "{profile}"' in text["profile"], text
+        assert "run doctor again" in text["profile"], text
     # No profile to go by.
     for name, env, say in (("mac/new", None, "cannot read the profile mac/new"), (None, None, "no profile is selected"),
                            ("../x", None, "a participant name is expected")):
@@ -5625,6 +5627,16 @@ def e_wrapper_doctor(srv, w):
     # A line that curl does not take: what curl says quotes it, and it can be a token.
     write(more=f"{srv.tokens[me]}\n")
     doctor()
+    # curl names the host it did not find. Here that is the token, and next to it a password.
+    odd_token = "aToken-of-another-form"
+    secrets_of_all.append(odd_token)
+    write(address=f"http://{odd_token}.invalid", token=odd_token)
+    found, text = doctor()
+    assert found == results(ok=ALL[:1], fail=["server"], skip=ALL[2:]) and "[hidden].invalid" in text["server"], text
+    secrets_of_all.append("a-password")
+    write(address=url.replace("//", "//somebody:a-password@"))
+    found, text = doctor()
+    assert found == results(ok=ALL) and url.replace("//", "//[hidden]@") in text["server"], text
 
     # The token: one nobody has, none, and one of somebody else.
     write(token="no-such-token")
@@ -5699,6 +5711,39 @@ def e_wrapper_doctor(srv, w):
             skips = ["clock"] if fails == ["token"] else []
             assert found == results(ok=[n for n in ALL if n not in fails + skips], fail=fails, skip=skips), (changes, text)
             assert say in text[fails[0]], (say, text)
+        # A server that sends the token back in a word that doctor prints: it was given the token.
+        mine, body = srv.tokens[me], lambda path: json.loads(good[path][1])
+        for path, name, check in (("/health", "disk", "server"), ("/health", "version", None), ("/version", "version", "version"),
+                                  ("/version", "product", "version"), ("/agents", "you", "token"), ("/agents", "now", "clock")):
+            for said in (mine, "1.2.3-" + mine, mine.upper(), "win/" + mine):
+                there.answers = {**good, path: told({**body(path), name: said})}
+                found, text = doctor()
+                assert mine.upper() not in "".join(text.values()), text
+                skips = ["clock"] if check == "token" else []
+                assert found == results(ok=[n for n in ALL if n not in [check] + skips], fail=[check], skip=skips), (name, said, text)
+        # Words that are not the token and not what belongs there.
+        for path, name, said, check in (("/health", "disk", "fine", "server"), ("/version", "version", "1.2", "version"),
+                                        ("/version", "version", "1.2.3-" + "a" * 40, "version"), ("/agents", "you", "A/B", "token")):
+            there.answers = {**good, path: told({**body(path), name: said})}
+            found, text = doctor()
+            assert found[check] == "FAIL" and said not in text[check], (name, said, text)
+        # A time that is none, and an answer without one: the token is good all the same.
+        for now in ("2026-13-01T08:15:00Z", "2026-00-10T08:15:00Z", "2026-02-29T08:15:00Z", "2026-04-31T08:15:00Z",
+                    "2026-01-00T08:15:00Z", "2026-01-01T24:00:00Z", "2026-01-01T08:60:00Z", "2026-01-01T08:15:60Z",
+                    "1969-12-31T23:59:59Z", "0000-00-00T00:00:00Z", "2026-01-01", "now", "", None):
+            answer = {k: v for k, v in body("/agents").items() if k != "now"}
+            there.answers = {**good, "/agents": told(answer if now is None else {**answer, "now": now})}
+            found, text = doctor()
+            assert found == results(ok=[n for n in ALL if n != "clock"], fail=["clock"]), (now, text)
+            assert "does not say what time it has" in text["clock"], (now, text)
+        there.answers = {**good, "/agents": told({**body("/agents"), "now": "2024-02-29T08:15:00Z"})}
+        found, text = doctor()
+        assert found["clock"] == "FAIL" and "seconds ahead of the server" in text["clock"], text
+        # Zero bytes, which a shell drops from what it reads.
+        for body_of_it in (script + b"\0", b"\0" + script, script.replace(b"\n", b"\n\0", 1)):
+            there.answers = {**good, wrapper_path: (200, body_of_it)}
+            found, text = doctor()
+            assert found == results(ok=ALL[:-1], fail=ALL[-1:]), text
         for near in (-50, 50):
             there.answers = {**good, "/agents": agents(near)}
             assert doctor()[0] == results(ok=ALL), near
@@ -5735,6 +5780,26 @@ def e_wrapper_doctor(srv, w):
         write(address=front.url, more="insecure\n")
         found, text = doctor()
         assert found == results(ok=ALL, fail=["tls"], names=TLS) and "insecure" in text["tls"], text
+        # Switched off in each place that curl reads and under each name, with a certificate that is good.
+        # This curl says about every certificate that it is fine, as the one of Windows does.
+        like_windows = os.path.join(home, "like-windows")
+        os.mkdir(like_windows)
+        with open(os.path.join(like_windows, "curl"), "w") as f:
+            f.write(f"#!/bin/bash\nexec {shlex.quote(shutil.which('curl'))} \"${{@//%{{ssl_verify_result\\}}/0}}\"\n")
+        os.chmod(f.name, 0o755)
+        env = {"PATH": like_windows + os.pathsep + os.environ["PATH"]}
+        good_one, aside = f'cacert = "{front.cert}"\n', os.path.join(home, "aside.curl")
+        for more, rc_file, nested in (("insecure\n", "", ""), ("-k\n", "", ""), ("-sk\n", "", ""), ("--insecure\n", "", ""),
+                                      ("", "insecure\n", ""), (f'config = "{aside}"\n', "", "insecure\n")):
+            write(address=front.url, more=good_one + more)
+            for path, content in ((os.path.join(home, ".curlrc"), rc_file), (aside, nested)):
+                with open(path, "w") as f:
+                    f.write(content)
+            found, text = doctor(env=env)
+            assert found == results(ok=ALL, fail=["tls"], names=TLS) and "is not checked" in text["tls"], (more, rc_file, text)
+        write(address=front.url, more=good_one + "insecure\nno-insecure\n")
+        found, text = doctor(env=env)
+        assert found == results(ok=TLS, names=TLS), text
     finally:
         front.close()
 

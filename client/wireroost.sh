@@ -671,16 +671,23 @@ sha256_of() {
   actual=${actual%% *}
 }
 # epoch_of TIME — a time as the server writes it (2027-01-31T08:15:00Z) in
-# seconds since 1970, in $epoch; empty when it is not such a time. date reads
-# a time in one way on Linux and in another on macOS.
+# seconds since 1970, in $epoch; empty when it is not such a time or there is
+# no such day. date reads a time in one way on Linux and in another on macOS.
 epoch_of() {
-  local LC_ALL=C t=$1 y m d
+  local LC_ALL=C t=$1 y m d days=31
   epoch=''
   case "$t" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
     *) return 0 ;;
   esac
   y=$((10#${t:0:4})); m=$((10#${t:5:2})); d=$((10#${t:8:2}))
+  case "$m" in
+    4|6|9|11) days=30 ;;
+    2) days=28
+       if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then days=29; fi ;;
+  esac
+  { [ "$y" -ge 1970 ] && [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le "$days" ]; } || return 0
+  case "${t:11:2}:${t:14:2}:${t:17:2}" in 2[4-9]*|[3-9]*|??:[6-9]*|*:[6-9]?) return 0 ;; esac
   # The year begins in March here, so that the leap day is its last day.
   if [ "$m" -gt 2 ]; then m=$((m - 3)); else m=$((m + 9)); y=$((y - 1)); fi
   d=$((365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 719469))
@@ -1132,29 +1139,71 @@ case "$cmd" in
     ;;
 
   # doctor — what an agent's machine needs to work with the server, one check
-  # after another. Nothing of the token is printed: what curl says about a
-  # profile it does not like can quote a line of it, so its messages go to a
-  # file, and only the last one about the connection is taken from there.
+  # after another. The token is never printed. What curl says about a profile
+  # it does not like can quote a line of it, so its messages go to a file, and
+  # only the last one about the connection is taken from there. What answers at
+  # the address has been sent the token and may send it back, so a word of an
+  # answer is printed only in the form it has to have, and never with the token
+  # in it. At the end every line goes through hide.
   doctor)
     failed=0
+    # learn_secrets — what hide takes out: the token of the profile, and a user
+    # name and password in the address. Read by the shell itself, as in
+    # scan_profile. Shorter than 8 characters it is no secret, and taking it
+    # out would only spoil the words around it.
+    secrets=()
+    learn_secrets() {
+      local LC_ALL=C line one
+      local bearer='[Bb][Ee][Aa][Rr][Ee][Rr]["=:'$' \t'']+([^"'$' \t\r'']+)' login='^[A-Za-z]+://([^/?#]+)@'
+      while IFS= read -r line || [ -n "$line" ]; do
+        if [[ $line =~ $bearer ]]; then
+          one=${BASH_REMATCH[1]}
+          [ "${#one}" -lt 8 ] || secrets[${#secrets[@]}]=$one
+        fi
+      done < "$cfg"
+      if [[ $base =~ $login ]]; then secrets[${#secrets[@]}]=${BASH_REMATCH[1]}; fi
+    }
+    # hide TEXT — the text without the secrets, in $hidden.
+    hide() {
+      local LC_ALL=C one
+      hidden=$1
+      for one in ${secrets[@]+"${secrets[@]}"}; do hidden=${hidden//"$one"/[hidden]}; done
+    }
     # Each of these prints the line of one check.
-    pass() { echo "OK   $1: $2" || failed=1; }
-    fail() { failed=1; echo "FAIL $1: $2"; echo "     $3"; }
+    pass() { hide "$2"; echo "OK   $1: $hidden" || failed=1; }
+    fail() { failed=1; hide "$2"; echo "FAIL $1: $hidden"; hide "$3"; echo "     $hidden"; }
     # skip WHY CHECK...
     skip() {
       local why=$1 check; shift
       for check; do echo "SKIP $check: $why"; done
     }
-    # ask PATH — one request. Its messages are not printed: the line of the
-    # check says what is wrong. $verified is 0 when curl has checked the
-    # certificate of the server and found it good.
-    ask() {
-      call GET "$1" -w '%{http_code} %{ssl_verify_result} %{num_connects}' 2>/dev/null
-      verified=$took
-    }
-    # said — the error message of curl, without what may not be printed.
+    # ask PATH [curl arguments...] — one request. Its messages are not printed:
+    # the line of the check says what is wrong.
+    ask() { call GET "$@" 2>/dev/null; }
+    # said — the error message of curl, without what may not be printed. A long
+    # hexadecimal number looks like a token, maybe one that is not in the
+    # profile itself or that curl has cut short.
     said() {
-      sed -n 's/^curl: ([0-9]*) //p' "$curl_log" | tail -n 1 | LC_ALL=C tr -cd '[:print:]'
+      sed -n 's/^curl: ([0-9]*) //p' "$curl_log" | tail -n 1 | LC_ALL=C tr -cd '[:print:]' |
+        LC_ALL=C sed -E 's/[0-9A-Fa-f]{32,}/[hidden]/g'
+    }
+    # unchecked — whether curl takes any certificate from the server. The
+    # option for that can be in the profile, in a file that the profile names
+    # or in the .curlrc of the user, under more than one name, and what curl
+    # reports about the certificate (ssl_verify_result) is no proof: with
+    # Schannel on Windows it is 0 also when nobody looked at it. So curl is
+    # asked to check it against a file of certificates that cannot be there: it
+    # fails then, unless it does not check. With ca-native some versions have a second
+    # source of certificates, and others do not know the option (code 2).
+    # Returns 0 when nothing is checked, 1 when it is, 2 when that is not clear.
+    unchecked() {
+      ask /health --cacert "$tmp/none"
+      [ "$curl_code" != 0 ] || ask /health --cacert "$tmp/none" --no-ca-native
+      case "$curl_code" in
+        0|2) return 0 ;;
+        51|60|77) return 1 ;;
+        *) return 2 ;;
+      esac
     }
     # odd CHECK — the answer, or its absence, is not one of those expected.
     odd() {
@@ -1163,11 +1212,24 @@ case "$cmd" in
       fail "$1" "the server did not answer as it should ($what)" \
         "Run doctor again. If it stays so, whoever runs the server finds more in its log."
     }
-    # field NAME — a word of the JSON answer. In a text of somebody the quotes
-    # are escaped, so it does not look like a field.
-    field() { sed -n 's/.*[{,]"'"$1"'":"\([A-Za-z0-9.+/:-]*\)".*/\1/p' "$tmp"; }
+    # field NAME — a word of the JSON answer, in $value; empty when it is not
+    # there, has another form than that field has, or has the token in it. In
+    # a text of somebody the quotes are escaped, so it does not look like a
+    # field.
+    field() {
+      local LC_ALL=C number='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' token='[0-9A-Fa-f]{64}'
+      value=$(sed -n 's/.*[{,]"'"$1"'":"\([A-Za-z0-9.+/:-]*\)".*/\1/p' "$tmp")
+      case "$1" in
+        disk) case "$value" in ok|low|full) ;; *) value='' ;; esac ;;
+        version) { [ "${#value}" -le 32 ] && [[ $value =~ $number ]]; } || value='' ;;
+        you) valid_name "$value" || value='' ;;
+      esac
+      hide "$value"
+      if [ "$hidden" != "$value" ] || [[ $value =~ $token ]]; then value=''; fi
+    }
     curl_log=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
     setup="run the setup command that wireroost add printed for this participant again"
+    [ "$regular" -eq 0 ] || learn_secrets
 
     if [ "$regular" -eq 0 ]; then
       fail profile "$cfg is not a regular file, and what is read from it is gone after one request" \
@@ -1180,7 +1242,7 @@ case "$cmd" in
       ????------*) pass profile "$cfg, which only its owner can read" ;;
       *)
         fail profile "other users of this machine may read or change $cfg, and the token is in it ($mode)" \
-          "Close it: chmod 600 \"$cfg\". If somebody may have read it, ask the owner of the server for a new token." ;;
+          "Close it: chmod 600 \"$cfg\", and run doctor again. If somebody may have read it, ask the owner of the server for a new token." ;;
     esac
 
     tls=''
@@ -1192,7 +1254,8 @@ case "$cmd" in
         line=''; IFS= read -r line < "$tmp" || :
         case "$http_code $line" in
           '200 {'*'"status":"ok"'*)
-            reached=1; pass server "$base works, disk $(field disk)" ;;
+            reached=1; field disk
+            if [ -n "$value" ]; then pass server "$base works, disk $value"; else odd server; fi ;;
           '503 {'*'"status":"unavailable"'*)
             reached=1
             fail server "$base answers, but its database does not (HTTP 503)" \
@@ -1239,25 +1302,29 @@ case "$cmd" in
       exit 1
     fi
     if [ -n "$tls" ]; then
-      if [ "$verified" = 0 ]; then
-        pass tls "the certificate of the server is accepted"
-      else
-        fail tls "the certificate of the server is not checked: the profile switches that off" \
-          "Take the line insecure out of the profile and name the root certificate there: cacert = \"/path/to/root.crt\"."
-      fi
+      unchecked
+      case $? in
+        0)
+          fail tls "the certificate of the server is not checked: the profile or the .curlrc of this user switches that off" \
+            "Take the line insecure (or -k) out of it and name the root certificate in the profile: cacert = \"/path/to/root.crt\"." ;;
+        1) pass tls "the certificate of the server is checked and accepted" ;;
+        *)
+          fail tls "it is not clear whether the certificate of the server is checked (curl code $curl_code)" \
+            "Run doctor again. If it stays so, look for the line insecure (or -k) in the profile and in the .curlrc of this user." ;;
+      esac
     fi
 
     ask /version
     case "$curl_code $http_code" in
       '0 200')
-        version=$(field version)
+        field version; version=$value; field product
         # What the commands of this wrapper ask for, by the names that the
         # server lists.
         missing=''
         for need in agents attachments chats help history inbox read-new send status text-format; do
           grep -q "\"capabilities\":\[[^]]*\"$need\"" "$tmp" || missing="$missing $need"
         done
-        if [ "$(field product)" != WireRoost ] || [ -z "$version" ]; then odd version
+        if [ "$value" != WireRoost ] || [ -z "$version" ]; then odd version
         elif [ -n "$missing" ]; then
           fail version "the server is $version and does not have what this wrapper asks for:$missing" \
             "Update the server, or install the wrapper that it serves: $setup."
@@ -1273,11 +1340,11 @@ case "$cmd" in
     began=$(date +%s)
     ask /agents
     ended=$(date +%s)
-    now=''
+    now=''; you=''
     case "$curl_code $http_code" in
       '0 200')
-        now=$(field now); you=$(field you)
-        if [ -z "$now" ] || [ -z "$you" ]; then odd token
+        field now; now=$value; field you; you=$value
+        if [ -z "$you" ]; then odd token
         elif [ "$have_profile" -eq 1 ] && [ "$you" != "$profile" ]; then
           fail token "the server takes it, but it is the token of $you and not of $profile" \
             "Two profiles were mixed up: $setup."
@@ -1297,8 +1364,11 @@ case "$cmd" in
     # Apart by less than the request took, or by a second, is not apart: the
     # server gives whole seconds.
     epoch_of "$now"
-    if [ -z "$epoch" ]; then
+    if [ -z "$you" ]; then
       skip "needs the time of the server, which comes with an accepted token" clock
+    elif [ -z "$epoch" ]; then
+      fail clock "the server does not say what time it has" \
+        "Its answer has no time in it that can be read. Check what is between this machine and the server, and update the server."
     else
       apart=0; way=''
       if [ "$epoch" -gt "$ended" ]; then apart=$((epoch - ended)); way='behind'
@@ -1317,12 +1387,18 @@ case "$cmd" in
     elif [ ! -f "$own" ] || [ ! -r "$own" ]; then
       fail wrapper "this script was not started from a file, so there is nothing to compare" \
         "Call the installed wrapper by its path."
-    # A letter at the end: the shell drops the line ends there.
-    elif [ "$(cat "$own"; echo x)" = "$(cat "$tmp"; echo x)" ]; then
-      pass wrapper "$own is the one the server gives"
     else
-      fail wrapper "$own is not the one the server gives" \
-        "Replace it: curl -fsS -o \"$own\" $base/client/wireroost.sh, or $setup."
+      # Not in the shell: it drops a zero byte from what it reads.
+      cmp -s -- "$own" "$tmp"
+      case $? in
+        0) pass wrapper "$own is the one the server gives" ;;
+        1)
+          fail wrapper "$own is not the one the server gives" \
+            "Replace it: curl -fsS -o \"$own\" $base/client/wireroost.sh, or $setup." ;;
+        *)
+          fail wrapper "$own could not be compared with the one the server gives" \
+            "Check that the program cmp is installed (in the package diffutils)." ;;
+      esac
     fi
     exit "$failed"
     ;;
