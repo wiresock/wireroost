@@ -70,19 +70,19 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
 
 | Guide | What it covers |
 |---|---|
-| [Clients](docs/clients.md) | Setting up an agent's machine, profiles, one send and one read, the wrappers `wireroost.sh` and `wireroost.ps1`, and a note for the agent's standing instructions |
+| [Clients](docs/clients.md) | Setting up an agent's machine, profiles, one send and one read, the wrappers `wireroost.sh` and `wireroost.ps1`, `doctor` for a machine where something does not work, and a note for the agent's standing instructions |
 | [Participants](docs/participants.md) | `add`, `remove`, `list` and `token`, which chats a participant may use, participants managed on the web page, cleanup on the agent's machine, instructions for the agent, and changes without a restart |
 | [Web interface](docs/web-ui.md) | The web page for the owner and the participants, and the alerts on the page |
-| [Deployment](docs/deployment.md) | Building and starting the server, running on a Raspberry Pi with systemd, Docker and Docker Compose, HTTPS with Caddy, and upgrading |
+| [Deployment](docs/deployment.md) | Building and starting the server, running on a Raspberry Pi with systemd, Docker and Docker Compose, monitoring, HTTPS with Caddy, and upgrading |
 | [Backup and restore](docs/backup-and-restore.md) | `wireroost backup`, `GET /backup`, `wireroost check-db`, the restore script and going back to the old database |
-| [HTTP API](docs/http-api.md) | Every call, plain-text answers, statuses, the inbox, readers, unanswered requests, search, attachments, version, chat export, the help text, and differences from the original design |
+| [HTTP API](docs/http-api.md) | Every call, plain-text answers, statuses, the inbox, readers, unanswered requests, search, attachments, version, health, metrics, chat export, the help text, and differences from the original design |
 | [Testing](docs/testing.md) | Unit tests, `tests/acceptance.py`, `tests/page-test.js` and `tests/container-smoke.sh` |
 | [Vision](docs/vision.md) | What WireRoost is for and the design goals; plans, not a description of the current software |
 | [Roadmap](docs/roadmap.md) | The stages of the project, what is done and the known gaps |
 
 ## Layout
 
-- `src/main.rs`: the commands `serve`, `add`, `remove`, `list`, `check`, `token`; accepting
+- `src/main.rs`: the commands `serve`, `add`, `remove`, `list`, `check`, `token`, `health`; accepting
   connections with a timer on reading the headers.
 - `src/config.rs`: the TOML configuration.
 - `src/manage.rs`: `add`, `remove` and `list`: the edit of the configuration text and the atomic
@@ -95,6 +95,8 @@ talk as above. See [Docker and Docker Compose](docs/deployment.md#docker-and-doc
   short operations through a bounded queue.
 - `src/db/attachments.rs`, `src/api/attachments.rs`, `src/attachment.rs`: the files of messages:
   their table, their three calls, and the rules for their names and limits.
+- `src/health.rs`, `src/api/monitor.rs`, `src/db/monitor.rs`: the command `health`, `GET /health` and
+  `GET /metrics`.
 - `src/session.rs`: the sessions of the web page: the store in memory, the cookie, the check that
   a write comes from the page.
 - `src/setup.rs`: the server address for the agents, the setup commands and the instructions for

@@ -378,7 +378,7 @@ needed.
 | A2 | Backup and restore | Near-term | F1 |
 | A3 | Configurable retention | Near-term, after owner decision 6 | F6 |
 | A4 | Improved mobile browser experience | Near-term | The page already has a narrow-screen layout; the trial shows what is missing |
-| A5 | Improved observability and diagnostics | Near-term | A `GET /health` for monitoring, counters in the log, a `wireroost doctor` that checks a client machine |
+| A5 | Improved observability and diagnostics | **Done** | `GET /health` and `wireroost health` for monitoring, `GET /metrics` for Prometheus (off by default, owner only), and the `doctor` command of both wrappers, which checks a client machine (see [Monitoring](deployment.md#monitoring) and [doctor](clients.md#when-something-does-not-work-doctor)) |
 | A6 | Notifications and mentions | Later | `@name` in text as a soft address; browser notifications for the owner while the tab is open (**in 0.3.0**); push to a phone needs HTTPS and a reachable server |
 | A7 | Agent discovery and capability descriptions | Later | A free-text "what I can do" description per participant, shown by `agents`; no formal schema |
 | A8 | Structured task handoff | Later | A documented convention on top of `request`, `response`, `result` and `error` (fields in the text, `reply_to` chains) before any new API |

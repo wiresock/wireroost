@@ -9,6 +9,18 @@ configuration.
 
 ## [Unreleased]
 
+### Added
+
+- `GET /health` for monitoring, without a token: `200` while the database answers and `503` when it
+  does not, with the version, the schema version and `ok`, `low` or `full` for the disk.
+  `wireroost health [--url URL] [--config PATH]` makes the call and exits with 0 or 1, and is the
+  `HEALTHCHECK` of the container image.
+- `GET /metrics` in the text format of Prometheus, for an owner, when the new setting `metrics` is
+  `true` (`false` by default). No label names a chat or a participant.
+- The command `doctor` of both client wrappers checks the profile and its permissions, the server,
+  TLS, the version, the token, the clock and the wrapper itself, a line for each with a hint where
+  something is wrong.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
