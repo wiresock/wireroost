@@ -14,6 +14,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
 COPY client ./client
+# The MCP bridge is a member of the workspace, so cargo needs its manifest and source to be
+# there. It is not built: the command below builds the server alone.
+COPY wireroost-mcp ./wireroost-mcp
 # The release profile of Cargo.toml builds a small binary, and the musl target of this image
 # links it statically by default. Do not set crt-static in RUSTFLAGS here: without --target it
 # also applies to the procedural macro crates, and cargo refuses to build those.

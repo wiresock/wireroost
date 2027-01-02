@@ -5,6 +5,7 @@
 ## Contents
 
 - [Testing](#testing)
+- [The MCP bridge](#the-mcp-bridge)
 - [The container smoke test](#the-container-smoke-test)
 
 ## Testing
@@ -336,6 +337,33 @@ writing to the chats during the test. The page acknowledges what it shows, so th
 the owner's read positions in its own chats; the title checks compare the page with the
 owner's `GET /inbox` and so allow other unread chats on the server. The test leaves the chats
 `ui-demo-<run>`, `ui-new-<run>` and `ui-send-<run>` behind.
+
+## The MCP bridge
+
+```bash
+cargo test -p wireroost-mcp
+```
+
+Besides its unit tests (the profile, the arguments, the keys of repeated messages, the files) the
+bridge has two sets of tests that start it as an MCP client does and drive it over standard input
+and output:
+
+- `wireroost-mcp/tests/server.rs` with a real server, which the test builds and starts on a free
+  port: a conversation of two agents with a wait that a message ends, `ack`, requests, search and a
+  message too long for a page; a repeated `send`; a cancelled wait and a client that goes away, after
+  which the server no longer shows the participant as waiting; a file sent and saved with its
+  SHA-256, and a name that is taken; signals. `WIREROOST_BIN` names another server to test with.
+- `wireroost-mcp/tests/stub.rs` with a stand-in for the server: clients of the protocol before and
+  since July 2026, the request each tool makes, arguments that are refused before any request, a
+  broken connection and the key of the repeat, also when a try after it, a repeat or a call beside it
+  is refused, servers that are too old, something else, or come
+  later, a damaged, a cut and a nameless file, HTTPS with `cacert`, and the
+  token: in an answer, in an argument, as a number too, in the address, and in everything the bridge
+  says before it serves a client, also with tokens made by hand that look like a part of a profile.
+
+CI runs them on Linux and macOS. The server does not run on Windows, so there CI runs all but
+`server.rs`. It also makes the release builds for the six systems and starts the ones it can. Not
+covered: a Windows client with a server on another machine, and the clients themselves.
 
 ## The container smoke test
 

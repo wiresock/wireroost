@@ -1,5 +1,6 @@
 # CI for WireRoost: formatting, clippy, unit tests, acceptance scenarios with PowerShell 7
-# (on Linux and on macOS), the page test, and the confidentiality guard.
+# (on Linux and on macOS), the page test, the MCP bridge on Linux, macOS and Windows with its
+# release builds, and the confidentiality guard.
 #
 # Template kept outside .github/workflows/ in the private development repository, where
 # GitHub Actions does not run it; the export to the public repository places it in
@@ -55,9 +56,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   acceptance:
     name: Acceptance scenarios (with PowerShell 7)
@@ -82,8 +83,29 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # The server does not run on Windows; the bridge is a client and does. Its tests with a real
+  # server run on the other two systems, as part of the workspace.
+  windows-mcp:
+    name: wireroost-mcp, clippy and test (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p wireroost-mcp --all-targets --locked -- -D warnings
+      - run: cargo test -p wireroost-mcp --locked
+
+  mcp-binaries:
+    name: Release builds
+    uses: ./.github/workflows/mcp-binaries.yml
+    with:
+      version: ci
 
   macos-acceptance:
     name: Acceptance scenarios (macOS)

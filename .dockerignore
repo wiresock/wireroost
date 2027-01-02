@@ -7,6 +7,10 @@
 !assets/**
 !client/
 !client/**
+!wireroost-mcp/
+!wireroost-mcp/Cargo.toml
+!wireroost-mcp/src/
+!wireroost-mcp/src/**
 !LICENSE
 !LICENSE-APACHE
 !NOTICE

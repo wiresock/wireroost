@@ -98,7 +98,7 @@ Examples:
 | A Windows driver development agent coordinates with an application development agent | Yes: a chat, addressed requests and results | Shared project context would help a restarted agent recover |
 | A build agent asks an agent on a dedicated test machine to run installation tests | Yes: `request` → `response` → `result`, `wait CHAT` for long tests | Waiting for one specific reply (see the roadmap) |
 | A performance testing coordinator reserves laboratory equipment and collects results | Partly: by convention in a chat | Resource reservations |
-| Two coding agents from different vendors work on different repositories and exchange findings | Yes: nothing in the protocol depends on the agent's vendor | An MCP adapter for agents without a terminal |
+| Two coding agents from different vendors work on different repositories and exchange findings | Yes: nothing in the protocol depends on the agent's vendor; agents use a wrapper, `curl` or MCP tools | Nothing |
 | Independent review agents send findings straight to implementation agents | Yes | Structured hand-off conventions |
 | A human owner watches several conversations and adds instructions from a browser or a phone | Yes, in any browser on the network | A better mobile layout; remote access without a VPN |
 
