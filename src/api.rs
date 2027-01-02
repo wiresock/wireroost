@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 mod attachments;
+mod monitor;
 pub use attachments::keep_expiring;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -244,6 +245,11 @@ pub struct AppState {
     /// The turns there are for taking a file and for sending one out.
     uploads: attachments::Turns,
     downloads: attachments::Turns,
+    /// The last answer of `GET /health`.
+    health: monitor::HealthCheck,
+    /// What `GET /metrics` counts, and whether there is such a call.
+    counters: Arc<monitor::Counters>,
+    metrics: bool,
     /// A pause between an empty fetch and the start of the wait: for unit tests only.
     #[cfg(test)]
     test_delay: Option<Duration>,
@@ -332,6 +338,9 @@ impl AppState {
             attachments: cfg.attachment_limits(),
             uploads: attachments::Turns::uploads(),
             downloads: attachments::Turns::downloads(),
+            health: Default::default(),
+            counters: Arc::new(monitor::Counters::new()),
+            metrics: cfg.metrics,
             #[cfg(test)]
             test_delay: None,
             #[cfg(test)]
@@ -654,7 +663,12 @@ fn usable_public_url(cfg: &Config) -> Option<String> {
 }
 
 pub fn router(state: App) -> Router {
-    Router::new()
+    let mut routes = Router::new();
+    // Without the setting there is no such call: `404` with any token.
+    if state.metrics {
+        routes = routes.route("/metrics", get(monitor::metrics));
+    }
+    routes
         .route("/", get(index))
         .route("/favicon.svg", get(favicon))
         .route("/session", post(create_session).delete(delete_session))
@@ -668,6 +682,7 @@ pub fn router(state: App) -> Router {
         .route("/search", get(search))
         .route("/status", post(set_status))
         .route("/version", get(version))
+        .route("/health", get(monitor::health))
         .route("/backup", get(backup))
         .route("/c/{chat}", get(history).post(send).delete(delete_chat))
         .route("/c/{chat}/export", get(export_chat))
@@ -682,7 +697,10 @@ pub fn router(state: App) -> Router {
         .route("/c/{chat}/attachments/{id}", get(attachments::download))
         .merge(participant_routes())
         .layer(DefaultBodyLimit::max(db::MAX_BODY))
-        .layer(axum::middleware::from_fn(log_request))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            log_request,
+        ))
         .with_state(state)
 }
 
@@ -761,7 +779,8 @@ async fn json_error(resp: Response) -> Response {
 }
 
 /// Log: method, route, status code and duration. No tokens, no cookies, no bodies.
-async fn log_request(req: Request, next: Next) -> Response {
+/// Counts the answer for `GET /metrics`.
+async fn log_request(State(app): State<App>, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let route = req
         .extensions()
@@ -775,6 +794,7 @@ async fn log_request(req: Request, next: Next) -> Response {
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         axum::http::HeaderValue::from_static("nosniff"),
     );
+    app.counters.answered(resp.status());
     let status = resp.status().as_u16();
     let ms = started.elapsed().as_millis() as u64;
     // The level of an event is a constant, so there are two events.
@@ -1358,7 +1378,7 @@ async fn delete_session(
 
 /// What this build can do, as `GET /version` lists it: sorted, unique and
 /// lowercase, one name per feature a client may look for.
-const CAPABILITIES: [&str; 23] = [
+const CAPABILITIES: [&str; 25] = [
     "agents",         // GET /agents
     "attachments",    // POST and GET /c/{chat}/attachments, /attachments/{id}
     "backup",         // GET /backup, owner only
@@ -1366,10 +1386,12 @@ const CAPABILITIES: [&str; 23] = [
     "chats",          // GET /chats
     "delete-chat",    // DELETE /c/{chat}, owner only
     "export",         // GET /c/{chat}/export
+    "health",         // GET /health, without a token
     "help",           // GET /help
     "history",        // GET /c/{chat}, ?after, ?before, /messages/{id}
     "idempotency",    // POST /c/{chat} with Idempotency-Key
     "inbox",          // GET /inbox
+    "metrics",        // GET /metrics, owner only, when the configuration has it
     "participants",   // /participants, owner only
     "read-new",       // GET /c/{chat}/new and POST /c/{chat}/ack
     "readers",        // GET /c/{chat}/readers
@@ -2043,11 +2065,13 @@ async fn send(
         storage: app.storage.clone(),
     };
     let notify = app.notifier();
+    let counters = app.counters.clone();
     let outcome = app
         .db
         .call(move |conn| {
             let outcome = db::post(conn, msg)?;
             if matches!(outcome, PostOutcome::Created(_)) {
+                counters.sent(ack.is_some());
                 notify();
             }
             Ok(outcome)
@@ -2478,9 +2502,14 @@ async fn ack(
     let format = Format::parse(p.format.as_deref())?;
     let reader = me.name.clone();
     let name = chat.clone();
+    let counters = app.counters.clone();
     let cur = app
         .db
-        .call(move |conn| db::ack(conn, &name, &reader, id))
+        .call(move |conn| {
+            let cur = db::ack(conn, &name, &reader, id)?;
+            counters.acknowledged();
+            Ok(cur)
+        })
         .await?;
     Ok(match format {
         Format::Json => json_response(StatusCode::OK, json!({ "acked_id": cur }).to_string()),
@@ -3039,6 +3068,7 @@ async fn remove_participant(
 #[cfg(test)]
 mod tests {
     mod attachments;
+    mod monitor;
 
     use super::*;
     use crate::names::{

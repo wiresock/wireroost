@@ -80,6 +80,9 @@ pub struct Config {
     /// How many days a file is kept; 0 for as long as its message.
     #[serde(default)]
     pub attachment_max_age_days: u64,
+    /// Whether an owner can read `GET /metrics`.
+    #[serde(default)]
+    pub metrics: bool,
     #[serde(default)]
     pub participants: Vec<Participant>,
 }
@@ -194,7 +197,7 @@ pub fn could_not_read(path: &Path, e: &std::io::Error) -> String {
     format!("could not read {}: {e}", path.display())
 }
 
-fn default_listen() -> String {
+pub fn default_listen() -> String {
     "0.0.0.0:8080".into()
 }
 fn default_db() -> PathBuf {
@@ -281,15 +284,29 @@ impl Config {
 
     /// `load_for_log` for a text that is already read.
     pub fn parse_for_log(text: &str, path: &Path) -> Result<Config, String> {
-        let cfg = toml::from_str(text).map_err(|e| {
+        Config::checked(Config::unchecked_for_log(text, path)?, path)
+    }
+
+    fn unchecked_for_log(text: &str, path: &Path) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| {
             let place = error_place(&e, text);
             format!(
                 "error in {0}: the file does not parse{place}. \
                  Run `{COMMAND} check --config {0}` to see what is wrong",
                 path.display()
             )
-        })?;
-        Config::checked(cfg, path)
+        })
+    }
+
+    /// `listen` alone, for a command that asks the running server. The rest of
+    /// the file is not checked: a server runs on with a file that somebody has
+    /// broken since. The output of that command can end up in a log, so an
+    /// error names only its place (see `load_for_log`).
+    pub fn listen_of(path: &Path) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| could_not_read(path, &e))?;
+        let cfg = Config::unchecked_for_log(&text, path)?;
+        check_listen(&cfg.listen)?;
+        Ok(cfg.listen)
     }
 
     /// The checked configuration from the text of the file at `path`.
@@ -376,6 +393,7 @@ impl Config {
             self.attachment_max_age_days != new.attachment_max_age_days,
             "attachment_max_age_days",
         );
+        note(self.metrics != new.metrics, "metrics");
         changed
     }
 
@@ -690,7 +708,7 @@ mod tests {
         let moved = format!(
             "listen = \"127.0.0.1:9000\"\ndb_path = \"/var/lib/wireroost/a.db\"\nmin_free_mb = 5\n\
              attachment_max_mb = 1\nattachment_total_mb = 2\nattachment_max_age_days = 3\n\
-             new_reader_start = \"end\"\nnew_reader_tail = 7\nread_timeout_secs = 3\nsynchronous = \"normal\"\n{more_people}"
+             new_reader_start = \"end\"\nnew_reader_tail = 7\nread_timeout_secs = 3\nsynchronous = \"normal\"\nmetrics = true\n{more_people}"
         );
         let moved = Config::parse(&moved, path).unwrap();
         assert_eq!(
@@ -705,7 +723,8 @@ mod tests {
                 "synchronous",
                 "attachment_max_mb",
                 "attachment_total_mb",
-                "attachment_max_age_days"
+                "attachment_max_age_days",
+                "metrics"
             ]
         );
     }

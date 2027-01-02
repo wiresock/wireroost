@@ -13,6 +13,7 @@
 - [A `db_path` that begins with `file:` or is `:memory:`](#a-db_path-that-begins-with-file-or-is-memory)
 - [Upgrading from 0.2.0 to 0.3.0](#upgrading-from-020-to-030)
 - [Docker and Docker Compose](#docker-and-docker-compose)
+- [Monitoring](#monitoring)
 - [HTTPS (optional)](#https-optional)
 
 ## Building and starting the server
@@ -428,6 +429,92 @@ network (see [HTTPS](#https-optional)).
 [`tests/container-smoke.sh`](../tests/container-smoke.sh) checks this bootstrap: it creates an
 owner and a participant in a fresh volume, starts the server, exchanges a message and checks
 that the message is still there after a restart (see [Testing](testing.md)).
+
+## Monitoring
+
+`wireroost health` asks the running server whether it works ([`GET /health`](http-api.md#health),
+no token needed) and answers with the exit code: 0 when its database answers, 1 when it does not, or
+when there is no answer within 4 seconds.
+
+```text
+$ wireroost health --config /etc/wireroost/wireroost.toml
+WireRoost 0.4.0 at 127.0.0.1:8080 works, disk ok
+```
+
+It asks at the address that `listen` in the configuration names, on this machine when that is
+`0.0.0.0`; without `--config` in `./wireroost.toml`, and without such a file at port 8080 of this
+machine. `--url http://roost.local:8080` asks another server. The command speaks plain HTTP only: to
+ask through a proxy with HTTPS, use `curl -fsS https://roost.local/health`. A disk that is `low` or
+`full` is in the line and does not change the exit code.
+
+**systemd.** `Restart=on-failure` in the unit already starts a server again that has ended. To hear
+of one that runs and does not work, let a timer ask:
+
+```ini
+# /etc/systemd/system/wireroost-health.service
+[Unit]
+Description=Ask WireRoost whether it works
+# What to do about a failure, for example a unit of yours that sends a mail:
+# OnFailure=notify-admin@%n.service
+
+[Service]
+Type=oneshot
+User=wireroost
+ExecStart=/usr/local/bin/wireroost health --config /etc/wireroost/wireroost.toml
+```
+
+```ini
+# /etc/systemd/system/wireroost-health.timer
+[Unit]
+Description=Ask WireRoost every minute whether it works
+
+[Timer]
+OnCalendar=minutely
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now wireroost-health.timer
+systemctl list-units --failed                # wireroost-health.service is there while the check fails
+journalctl -u wireroost-health -n 20
+```
+
+**Docker.** The image has this check as its `HEALTHCHECK`, every 30 seconds, and reads the address from
+the configuration in the volume, so it follows a changed `listen`:
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' wireroost     # starting, healthy or unhealthy
+docker exec wireroost wireroost health                           # the same check by hand
+```
+
+Docker only shows the state; it does not restart an unhealthy container. In Docker Compose another
+service can wait for it with `depends_on: {wireroost: {condition: service_healthy}}`.
+
+**Prometheus.** Put `metrics = true` into `wireroost.toml` and restart the server. `GET /metrics` takes
+an owner token, which opens everything else too, so give the monitor an owner of its own, whose token
+can be changed without touching yours, and keep it in a file that only Prometheus can read:
+
+```bash
+sudo wireroost add monitor --owner --config /etc/wireroost/wireroost.toml     # prints the token once
+```
+
+```yaml
+scrape_configs:
+  - job_name: wireroost
+    authorization:
+      credentials_file: /etc/prometheus/wireroost.token
+    static_configs:
+      - targets: ["roost.local:8080"]
+```
+
+Over plain HTTP that token crosses the network with every scrape: see [HTTPS](#https-optional) where
+the network is not trusted. The metrics are listed under [Metrics](http-api.md#metrics). Worth an
+alert: `up{job="wireroost"} == 0`, `wireroost_disk_free_bytes` close to `min_free_mb`,
+`wireroost_attachments_size_bytes` close to `wireroost_attachments_limit_bytes`, and a rise of
+`wireroost_http_responses_total{class="5xx"}`.
 
 ## HTTPS (optional)
 

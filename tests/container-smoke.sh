@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise first-run bootstrap, authenticated traffic and restart persistence.
+# Exercise first-run bootstrap, authenticated traffic, the health check and restart persistence.
 # Run on an isolated Docker host with port 8080 free.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,8 +31,17 @@ curl -fsS -H "Authorization: Bearer $owner_token" --data-binary 'bootstrap smoke
   'http://127.0.0.1:8080/c/bootstrap-smoke?type=request&to=lab/tester' >/dev/null
 curl -fsS -H "Authorization: Bearer $agent_token" \
   'http://127.0.0.1:8080/c/bootstrap-smoke' | grep -Fq 'bootstrap smoke marker'
+# The command by hand, then what Docker makes of it: the first check can take one interval.
+"${compose[@]}" exec -T wireroost wireroost health
+container=$("${compose[@]}" ps -q wireroost)
+for _ in $(seq 90); do
+  health=$(docker inspect --format '{{.State.Health.Status}}' "$container")
+  [ "$health" != healthy ] || break
+  sleep 1
+done
+[ "$health" = healthy ] || { echo "The container is not healthy: $health" >&2; exit 1; }
 "${compose[@]}" restart wireroost
 ready
 curl -fsS -H "Authorization: Bearer $agent_token" \
   'http://127.0.0.1:8080/c/bootstrap-smoke' | grep -Fq 'bootstrap smoke marker'
-echo 'Container bootstrap, authenticated exchange and restart passed.'
+echo 'Container bootstrap, authenticated exchange, health check and restart passed.'

@@ -76,6 +76,11 @@ attachment_total_mb = 256
 # the chat. After that time the file is removed, and its name, size and SHA-256 stay in the message.
 attachment_max_age_days = 0
 
+# GET /metrics, counters and gauges for Prometheus. Off by default; true switches it on for the
+# owner token, and the call does not exist otherwise. Read only at startup. GET /health, which tells
+# a monitor whether the server works, is always there and needs no token.
+metrics = false
+
 # Where a participant who comes to a chat for the first time starts reading:
 #   "tail"  - the last new_reader_tail messages from others, and before them every earlier
 #             message from others addressed to this participant (default);

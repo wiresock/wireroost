@@ -23,6 +23,7 @@ CHAT, PARTICIPANT, FILE, ID and TEXT:
   ~/.local/bin/wireroost.sh --profile {participant} status working "TEXT"
   ~/.local/bin/wireroost.sh --profile {participant} chats
   ~/.local/bin/wireroost.sh --profile {participant} agents
+  ~/.local/bin/wireroost.sh --profile {participant} doctor
 
   read waits up to 60 seconds for new messages from other participants, prints them and
   acknowledges them; it can wait 120 seconds at most. wait is read for a longer wait, such as
@@ -44,8 +45,10 @@ CHAT, PARTICIPANT, FILE, ID and TEXT:
   out. attachments lists the files of a chat. download saves one, by the ID of the file and not
   of the message, checks its SHA-256 and overwrites nothing; without --output the file is saved
   under its own name in the current directory. A file that cannot be checked is not saved, unless
-  you add --unverified. The wrapper run without a command, or with --help after a command, prints
-  every flag.
+  you add --unverified. doctor checks what the wrapper needs to work: your profile, the server,
+  the token, the clock and the wrapper itself, a line for each, with a hint where something is
+  wrong: run it when calls fail and you cannot tell why. The wrapper run without a command, or
+  with --help after a command, prints every flag.
 
   What the wrapper prints is short plain text. read and history print each message as a line
   with its ID and fields and, under it, the text, every line of it indented by two spaces:
@@ -179,6 +182,9 @@ json nor text is 400.
   Lists [text]:
     GET {base}/chats    GET {base}/agents
     /chats lists the 1000 most recently used chats at most; has_more says that there are more.
+
+  Whether the server works, also without a token: 200, or 503 when its database does not answer:
+    GET {base}/health
 
 Numbers in parameters (wait, limit, max_bytes, after, before, reply_to, ack, id) are decimal,
 digits only; leading zeros are allowed. wait from 0 to 120, limit from 1 to 50, max_bytes from

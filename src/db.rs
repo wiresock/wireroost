@@ -18,11 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 
 mod attachments;
+mod monitor;
 use attachments::{ATTACHMENTS_TABLE, add_attachments, has_attachments_table, same_attachment};
 pub use attachments::{
     Attachment, ListedAttachment, NewAttachment, attachment, attachment_part, attachments,
     attachments_of, expire_attachments,
 };
+pub use monitor::{Disk, Gauges, answers, gauges};
 
 /// Limit of a serialized page of history or new messages.
 pub const PAGE_BUDGET: usize = 64 * 1024;
@@ -3334,17 +3336,19 @@ const REQUESTS_SQL_UNINDEXED: &str = "WITH answered (id) AS (
 /// The query of requests that suits the database: the one with a lookup for
 /// each request only when the index of replies is there.
 fn requests_sql(conn: &Connection) -> rusqlite::Result<&'static str> {
-    let indexed: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master
-             WHERE type = 'index' AND name = 'messages_replies')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    Ok(if indexed {
+    Ok(if replies_are_indexed(conn)? {
         REQUESTS_SQL
     } else {
         REQUESTS_SQL_UNINDEXED
     })
+}
+
+fn replies_are_indexed(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+         WHERE type = 'index' AND name = 'messages_replies')",
+    )?
+    .query_row([], |r| r.get(0))
 }
 
 /// Requests (`type=request`) without an answer, newest first; true when there
@@ -5076,6 +5080,7 @@ fn export_part(conn: &Connection, export: &mut Export, out: &mut String) -> Resu
 #[cfg(test)]
 mod tests {
     mod attachments;
+    mod monitor;
 
     use super::*;
     use crate::names::{COMMAND, DEFAULT_DB};

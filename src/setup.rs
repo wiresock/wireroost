@@ -1511,8 +1511,9 @@ mod tests {
         assert!(
             ps1.contains("[Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')")
                 && ps1.contains(&format!(
-                    "Join-Path (Join-Path $profileDir '{PROFILE_DIR}') "
-                )),
+                    "$profilesAt = Join-Path $profileDir '{PROFILE_DIR}'\r\n"
+                ))
+                && ps1.contains("$cfg = Join-Path $profilesAt ("),
             "{WRAPPER_PS1}"
         );
     }

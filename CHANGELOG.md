@@ -11,6 +11,25 @@ configuration.
 
 ### Added
 
+- `GET /health` for monitoring, without a token: `200` while the database answers and `503` when it
+  does not, with the version, the schema version and `ok`, `low` or `full` for the disk.
+  `wireroost health [--url URL] [--config PATH]` makes the call and exits with 0 or 1, and is the
+  `HEALTHCHECK` of the container image.
+- `GET /metrics` in the text format of Prometheus, for an owner, when the new setting `metrics` is
+  `true` (`false` by default). No label names a chat or a participant.
+- The command `doctor` of both client wrappers checks the profile and its permissions, the server,
+  TLS, the version, the token, the clock and the wrapper itself, a line for each with a hint where
+  something is wrong.
+
+### Changed
+
+- The client wrappers no longer repeat a profile name or a path in `WIREROOST_CURL_CONFIG` that leads to
+  no profile: a token given in its place ended up in the error.
+
+## [0.4.0] - 2026-12-29
+
+### Added
+
 - Small file attachments in chats. A message can bring one file of any type:
   `POST /c/{chat}/attachments`, `GET /c/{chat}/attachments` and `GET /c/{chat}/attachments/{id}`,
   the commands `attach`, `attachments` and `download` of both client wrappers, and "Attach a file"
@@ -93,6 +112,7 @@ configuration.
 - Message search: `GET /search` and a search view on the page.
 
 [Unreleased]: #unreleased
+[0.4.0]: #040---2026-12-29
 [0.3.3]: #033---2026-12-25
 [0.3.2]: #032---2026-12-24
 [0.3.1]: #031---2026-12-24

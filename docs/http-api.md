@@ -13,13 +13,15 @@
 - [Search](#search)
 - [Attachments](#attachments)
 - [Version](#version)
+- [Health](#health)
+- [Metrics](#metrics)
 - [Chat export](#chat-export)
 - [Differences from the original design](#differences-from-the-original-design)
 - [The help text](#the-help-text)
 
 ## HTTP API
 
-All calls except the page itself, `GET /`, and the two client wrappers under `/client/` require
+All calls except the page itself, `GET /`, `GET /health` and the two client wrappers under `/client/` require
 `Authorization: Bearer <token>`. The author
 and the reader are determined by the token alone. The request body is plain text in UTF-8, the
 responses are JSON except the explicitly textual ones. The calls marked with `T` in the table
@@ -52,6 +54,8 @@ answer with plain text instead when `format=text` is added to their parameters (
 | `POST /session` | Sign in to the web page: the owner token in `Authorization` gives a session cookie and `{"you","owner"}`; another participant gets `403`. For browsers only. See [The web page](web-ui.md#the-web-page) |
 | `DELETE /session` | Sign out of the web page: ends the session of the cookie and takes the cookie away. `204`, also when there is none |
 | `GET /version` | Version, schema version, installation ID and capabilities of the server. Reads only. See [Version](#version) |
+| `GET /health` | Whether the server works: `200`, or `503` when its database does not answer. No token needed. Reads only. See [Health](#health) |
+| `GET /metrics` | Counters and gauges for Prometheus. Only with `metrics = true` in the configuration. Owner only. Reads only. See [Metrics](#metrics) |
 | `GET /participants`, `POST`, `PATCH`, `DELETE`, `POST /participants/rotate` | The participants and changes to the ones the server manages. Owner only. See [Participants managed on the web page](participants.md#participants-managed-on-the-web-page) |
 | `GET /backup` | A consistent copy of the database as one SQLite file. Owner only. See [Backup](backup-and-restore.md#backup) |
 
@@ -597,7 +601,7 @@ parameters and answers JSON only:
   "version": "0.3.0",
   "schema_version": 2,
   "installation_id": "3f9a1c0e7b2d4e6f8a0b1c2d3e4f5a6b",
-  "capabilities": ["agents", "attachments", "backup", "chat-isolation", "chats", "delete-chat", "export", "help", "history", "idempotency", "inbox", "participants", "read-new", "readers", "requests", "search", "send", "session", "status", "text-format", "waiting-status", "web-ui", "wrappers"]
+  "capabilities": ["agents", "attachments", "backup", "chat-isolation", "chats", "delete-chat", "export", "health", "help", "history", "idempotency", "inbox", "metrics", "participants", "read-new", "readers", "requests", "search", "send", "session", "status", "text-format", "waiting-status", "web-ui", "wrappers"]
 }
 ```
 
@@ -611,7 +615,8 @@ parameters and answers JSON only:
   across restarts, and a copy of the database file (a backup, a move to another machine) carries
   it along. It is an identifier, not a secret. It is `null` only while it waits for disk space.
 - `capabilities`: the features of this server, sorted. A client checks for a name in the list
-  instead of comparing version numbers.
+  instead of comparing version numbers. `metrics` is there whether the configuration switches them on
+  or not.
 
 The database records its schema version in `PRAGMA user_version` and is marked with
 `PRAGMA application_id` `0x57525354` ("WRST"); the installation ID is in the table `meta`. A
@@ -650,6 +655,53 @@ A journal that is not hot, such as one that SQLite keeps in `PERSIST` mode, chan
 
 The build of 0.2.0 from before schema versions still opens a stamped database: it does not read
 these marks.
+
+### Health
+
+`GET /health` tells a monitor whether the server works. It needs no token, takes no parameters and
+answers JSON:
+
+```json
+{"disk":"ok","schema":2,"status":"ok","version":"0.4.0"}
+```
+
+- The status code is the answer: `200` when the database answers, `503` with `"status":"unavailable"`
+  when it fails or does not answer within 3 seconds. The log of the server says why.
+- `version` and `schema` are `version` and `schema_version` of [`GET /version`](#version).
+- `disk` is `ok`; `low` when the free space is below `min_free_mb`, so that new messages are refused
+  with `507`; or `full` when less than 1 MiB is left on the disk, where an acknowledgement may not be
+  recorded either. Both are still `200`: the server works, reading goes on, and starting it again,
+  which is what a monitor may do about a failure, frees no space.
+
+It says nothing else, no name, no path and no number of anything, because anyone who reaches the
+server may ask. It only reads, so it works on a full disk, and it does not count as a request of a
+participant in `GET /agents`. The database is asked once a second at most, however many ask: an answer
+can be a second old. `wireroost health` makes this call and turns the answer into an exit code; see
+[Monitoring](deployment.md#monitoring).
+
+### Metrics
+
+With `metrics = true` in `wireroost.toml` (off by default, read at startup) `GET /metrics` answers an
+owner with counters and gauges in the text format of Prometheus,
+`text/plain; version=0.0.4; charset=utf-8`. Without the setting the call does not exist: `404` for
+everyone. With it, a call without a token gets `401` and a participant who is not an owner `403`.
+
+| Metric | Type | |
+|---|---|---|
+| `wireroost_messages_sent_total` | counter | Messages stored. A repeat with the same `Idempotency-Key` is not one |
+| `wireroost_acks_total` | counter | Acknowledgements recorded, also those that came with a message (`ack=`) |
+| `wireroost_open_waits` | gauge | `/new` and `/inbox` requests that are waiting for a message right now |
+| `wireroost_unanswered_requests` | gauge | Requests without an answer, as [`GET /requests`](#unanswered-requests) counts them, among the newest 10000 requests |
+| `wireroost_database_size_bytes` | gauge | The database file, with the space in it that is free for reuse and without the write-ahead log |
+| `wireroost_attachments_size_bytes` | gauge | All files of messages together |
+| `wireroost_attachments_limit_bytes` | gauge | What they may take: `attachment_total_mb` |
+| `wireroost_disk_free_bytes` | gauge | Free space on the disk that holds the database. Absent when the system does not tell |
+| `wireroost_http_responses_total{class="2xx"}` | counter | HTTP responses by the class of the status code: `2xx`, `3xx`, `4xx`, `5xx` |
+| `wireroost_uptime_seconds` | gauge | Since the server started |
+
+The counters begin at 0 when the server starts. No label holds the name of a chat or of a
+participant. The call only reads and works on a full disk; when the database does not answer it is
+`503`. How to set Prometheus up is in [Monitoring](deployment.md#monitoring).
 
 ### Chat export
 
