@@ -7,9 +7,11 @@
 //! anything is said about that profile. `say` and `print` are the only places
 //! that write to the standard error and the standard output (the lints at the
 //! top of `main.rs` see to it). What goes to the client goes through
-//! `clean_line` in `bridge.rs`.
+//! `clean_message` in `bridge.rs`.
 
 use std::sync::{PoisonError, RwLock};
+
+use serde_json::Value;
 
 const REMOVED: &str = "[token removed]";
 
@@ -30,7 +32,7 @@ pub fn hide(token: &str) {
         return;
     }
     // Inside JSON, and in a text that Rust quoted, which here is the same.
-    let quoted = serde_json::Value::from(token).to_string();
+    let quoted = Value::from(token).to_string();
     let quoted = quoted[1..quoted.len() - 1].to_owned();
     let mut tokens = TOKENS.write().unwrap_or_else(PoisonError::into_inner);
     for form in [token.to_owned(), quoted] {
@@ -51,15 +53,6 @@ pub fn clean(mut text: String) -> String {
     text
 }
 
-/// The same for a line of bytes, such as a message to the client.
-pub fn clean_line(line: Vec<u8>) -> Vec<u8> {
-    if !holds_token(&line) {
-        return line;
-    }
-    // JSON is UTF-8, so nothing is lost here.
-    clean(String::from_utf8_lossy(&line).into_owned()).into_bytes()
-}
-
 /// The same for what is said before a token is known, or about a file it
 /// could not be read from: without everything that looks like one. Not for
 /// other texts, because a SHA-256 looks the same.
@@ -76,6 +69,58 @@ pub fn clean_of_strangers(text: &str) -> String {
         rest = &after[next..];
     }
     clean(cleaned)
+}
+
+/// A message to the client, one line of JSON, without the token. The ID of a
+/// request stays as it is: it is the client's own, and the client knows the
+/// answer by it.
+pub fn clean_message(line: Vec<u8>) -> Vec<u8> {
+    if !holds_token(&line) {
+        return line;
+    }
+    let Ok(Value::Object(mut message)) = serde_json::from_slice(&line) else {
+        return clean(String::from_utf8_lossy(&line).into_owned()).into_bytes();
+    };
+    for (name, value) in &mut message {
+        if name != "id" {
+            clean_value(value);
+        }
+    }
+    let mut cleaned = Value::from(message).to_string().into_bytes();
+    if line.ends_with(b"\n") {
+        cleaned.push(b'\n');
+    }
+    cleaned
+}
+
+/// Not in the text of the JSON: a token of digits is a number there too, and
+/// a hole in place of a number is no JSON.
+fn clean_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean(std::mem::take(text)),
+        Value::Array(all) => all.iter_mut().for_each(clean_value),
+        Value::Object(all) => {
+            *all = std::mem::take(all)
+                .into_iter()
+                .map(|(name, mut value)| {
+                    clean_value(&mut value);
+                    (clean(name), value)
+                })
+                .collect();
+        }
+        Value::Number(number) if holds_token(number.to_string().as_bytes()) => {
+            *value = REMOVED.into();
+        }
+        _ => {}
+    }
+}
+
+/// Whether the token is in a value, at any depth and also as a number.
+pub fn value_holds_token(value: &Value) -> bool {
+    match value {
+        Value::String(text) => holds_token(text.as_bytes()),
+        other => holds_token(other.to_string().as_bytes()),
+    }
 }
 
 /// Whether the token is in what is about to be sent.
@@ -146,5 +191,29 @@ mod tests {
         ] {
             assert_eq!(clean_of_strangers(&text), left);
         }
+    }
+
+    #[test]
+    fn a_message_stays_one() {
+        hide("210987654321");
+        for (line, left) in [
+            (
+                r#"{"id":210987654321,"result":{"a":[210987654321,"x210987654321"]}}"#,
+                r#"{"id":210987654321,"result":{"a":["[token removed]","x[token removed]"]}}"#,
+            ),
+            (
+                r#"{"id":1,"error":{"210987654321":1.5}}"#,
+                r#"{"error":{"[token removed]":1.5},"id":1}"#,
+            ),
+            (r#"{"id":1}"#, r#"{"id":1}"#),
+            ("no JSON 210987654321", "no JSON [token removed]"),
+        ] {
+            let cleaned = String::from_utf8(clean_message(format!("{line}\n").into())).unwrap();
+            assert_eq!(cleaned, format!("{left}\n"));
+        }
+        assert!(value_holds_token(
+            &serde_json::json!({"a": [210987654321_u64]})
+        ));
+        assert!(!value_holds_token(&serde_json::json!(210987654322_u64)));
     }
 }

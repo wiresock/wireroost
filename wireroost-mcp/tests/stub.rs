@@ -980,6 +980,62 @@ fn a_short_token_is_refused() {
     assert!(!errors.contains("roost-7"), "{errors}");
 }
 
+/// A token of digits is a number as well, and an ID goes into the address of
+/// a request, which a server or a proxy writes to its log.
+#[test]
+fn a_token_that_is_a_number_goes_nowhere() {
+    let stub = Stub::of_this_version(echo);
+    let home = Home::new();
+    let token = "123456789012";
+    home.profile("alice", &stub.url, token);
+    let mut bridge = home.bridge("alice");
+    let number: u64 = token.parse().unwrap();
+    for value in [
+        json!(number),
+        json!(number as f64),
+        json!(-(number as i64)),
+        json!(token),
+        json!(format!("00{token}")),
+        json!([number]),
+        json!({"a": [{"b": number}]}),
+        json!({ token: 1 }),
+    ] {
+        for (tool, name, mut args) in [
+            ("get_message", "id", json!({"chat": "lab"})),
+            ("ack", "id", json!({"chat": "lab"})),
+            ("download", "id", json!({"chat": "lab", "path": "a"})),
+            ("history", "after", json!({"chat": "lab"})),
+            ("history", "before", json!({"chat": "lab"})),
+            ("search", "before", json!({"q": "a"})),
+            ("requests", "before", json!({})),
+            ("chats", "before", json!({})),
+            ("attachments", "before", json!({"chat": "lab"})),
+            ("send", "reply_to", json!({"chat": "lab", "text": "a"})),
+            ("send", "ack", json!({"chat": "lab", "text": "a"})),
+            ("attach", "ack", json!({"chat": "lab", "path": "a"})),
+            ("inbox", "wait", json!({})),
+        ] {
+            args[name] = value.clone();
+            let reply = bridge.tool(tool, args);
+            assert!(
+                reply.err().contains("holds the token of your profile"),
+                "{tool} {value}: {reply:?}"
+            );
+            assert!(!reply.err().contains(token), "{reply:?}");
+        }
+    }
+    assert_eq!(stub.seen().len(), 0);
+    // The ID next to it is an ordinary one.
+    let args = json!({"chat": "lab", "id": number + 1});
+    bridge.tool("get_message", args).ok();
+
+    // The ID of a request is the client's own, and comes back as it was: the
+    // client knows the answer by it.
+    bridge.write(&json!({"jsonrpc": "2.0", "id": number, "method": token}));
+    let answer = bridge.answer(number);
+    assert_eq!(answer["error"]["message"], "[token removed]", "{answer}");
+}
+
 /// The token from the side of the client: in no answer, and in no request.
 #[test]
 fn a_token_in_a_call_goes_nowhere() {

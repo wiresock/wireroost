@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{Api, Unfit};
 use crate::args::Args;
-use crate::out::{clean, clean_line};
+use crate::out::{clean, clean_message};
 use crate::tools::{self, Effect, Output};
 
 /// What a client tells the model about the server as a whole.
@@ -224,7 +224,7 @@ impl<W: AsyncWrite + Unpin> Cleaned<W> {
 
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.line);
-        self.ready.extend(clean_line(line));
+        self.ready.extend(clean_message(line));
     }
 
     /// Writes what is ready, all of it.

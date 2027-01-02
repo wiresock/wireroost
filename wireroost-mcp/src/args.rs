@@ -17,11 +17,9 @@ impl Args {
         Args(args.unwrap_or_default())
     }
 
-    /// The arguments that are texts, with their names.
-    pub fn texts(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+    /// The arguments as they came, with their names.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter()
     }
 
     /// Takes an argument out; `null` is the same as none.

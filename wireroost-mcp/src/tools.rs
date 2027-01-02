@@ -430,10 +430,12 @@ impl From<Answer> for Output {
 
 /// Runs a tool. An error is a text for the agent.
 pub async fn run(tool: &Tool, api: &Api, args: Args) -> Result<Output, String> {
-    // Also in a name or a key: the others see the one, and the server keeps
-    // the other.
-    for (name, text) in args.texts() {
-        without_token(name, text.as_bytes())?;
+    // Whatever the argument is: the others see a name, the server keeps a
+    // key, and an ID is in the address, which goes into logs.
+    for (name, value) in args.iter() {
+        if out::value_holds_token(value) {
+            return Err(holds_token(name));
+        }
     }
     match tool.name {
         "inbox" => inbox(api, args).await,
@@ -549,13 +551,8 @@ fn message_args(args: &mut Args) -> Result<(Query, Option<String>), String> {
 }
 
 /// The token in a chat would be a token for everyone in it.
-fn without_token(what: &str, bytes: &[u8]) -> Result<(), String> {
-    if out::holds_token(bytes) {
-        return Err(format!(
-            "{what} holds the token of your profile, and nothing was sent"
-        ));
-    }
-    Ok(())
+fn holds_token(what: &str) -> String {
+    format!("{what} holds the token of your profile, and nothing was sent")
 }
 
 async fn send(api: &Api, mut args: Args) -> Result<Output, String> {
@@ -672,7 +669,9 @@ async fn attach(api: &Api, mut args: Args) -> Result<Output, String> {
         },
     };
     let file = blocking(move || files::read(&path)).await?;
-    without_token("the file", &file)?;
+    if out::holds_token(&file) {
+        return Err(holds_token("the file"));
+    }
     // The text goes first and the file after it, with the length of the text
     // among the parameters: that tells the two apart.
     let query = query
