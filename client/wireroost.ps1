@@ -197,9 +197,16 @@ function Exit-With([int]$code) {
 # looks for the profile and the address. What is wrong there is an answer of
 # doctor and not an error; without them there is nothing more to check.
 $script:step = ''
+# The text without what doctor must not print: the tokens in $script:secrets,
+# and whatever has the form of a token of this server.
+$script:secrets = @()
+function Hide-Secrets([string]$text) {
+    foreach ($one in $script:secrets) { $text = $text.Replace($one, '[hidden]') }
+    return $text -creplace '[0-9A-Fa-f]{64,}', '[hidden]'
+}
 function Fail([string]$message) {
     if ($script:step -ceq 'profile') {
-        $lines = @("FAIL profile: $message")
+        $lines = @("FAIL profile: $(Hide-Secrets $message)")
         foreach ($check in @('server', 'version', 'token', 'clock', 'wrapper')) { $lines += "SKIP ${check}: needs a profile" }
         [Console]::Out.Write(($lines -join "`n") + "`n")
         Exit-With 1
@@ -379,10 +386,13 @@ if ($cmd -ceq 'get' -and $rest -ccontains '--raw') {
     $rest = @($rest | Where-Object { $_ -cne '--raw' })
 }
 if ($cmd -ceq 'doctor') {
-    if ($rest.Count -gt 0) { Fail "doctor: unexpected argument $($rest[0])" }
+    # The argument is not repeated: it may be a token.
+    if ($rest.Count -gt 0) { Fail 'doctor: takes no argument but --json' }
     $script:step = 'profile'
 }
 
+# A name or a path that leads to no profile is not repeated in the error: a
+# token that was given in its place would end up in a log.
 if ($haveProfile) {
     # A participant name: one or two parts of 1-64 characters [a-z0-9-] with a /
     # between them. Nothing else gets into a file name.
@@ -392,14 +402,15 @@ if ($haveProfile) {
     # DoNotVerify: the path is wanted also when the directory is not there yet.
     $profileDir = [Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')
     if (-not $profileDir) { Fail 'the directory of the profiles is unknown: the home directory of this user is not set' }
-    $cfg = Join-Path (Join-Path $profileDir 'wireroost') ($profileName.Replace('/', '_') + '.curl')
+    $profilesAt = Join-Path $profileDir 'wireroost'
+    $cfg = Join-Path $profilesAt ($profileName.Replace('/', '_') + '.curl')
     if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) {
-        Fail "cannot read the profile ${profileName}: $cfg. Check the name, or run the setup command that wireroost add printed for this participant"
+        Fail "cannot read the profile that $profileFrom names: $profilesAt has no such file, or it is not readable. Check the name, or run the setup command that wireroost add printed for this participant"
     }
 } else {
     $cfg = $env:WIREROOST_CURL_CONFIG
     if (-not $cfg) { Fail 'no profile is selected: pass --profile NAME before the command (or set WIREROOST_PROFILE, or WIREROOST_CURL_CONFIG)' }
-    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { Fail "cannot read the curl profile: $cfg" }
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { Fail 'cannot read the curl profile: WIREROOST_CURL_CONFIG names no file that can be read' }
 }
 # The full path of the profile, for reading it here and for curl. A relative
 # path is one in the current location of PowerShell, where the check above
@@ -430,8 +441,8 @@ if ($regular) {
         $bytes = [System.IO.File]::ReadAllBytes($cfgPath)
         $text = $utf8.GetString($bytes)
     } catch {
-        if ($haveProfile) { Fail "cannot read the profile ${profileName}: $cfg. Check the name, or run the setup command that wireroost add printed for this participant" }
-        Fail "cannot read the curl profile: $cfg"
+        if ($haveProfile) { Fail "cannot read the profile that $profileFrom names: $profilesAt has no such file, or it is not readable. Check the name, or run the setup command that wireroost add printed for this participant" }
+        Fail 'cannot read the curl profile: WIREROOST_CURL_CONFIG names no file that can be read'
     }
     # A text file has no zero byte, and what becomes of one differs: this
     # script, the versions of bash that run wireroost.sh and curl would each
@@ -440,6 +451,20 @@ if ($regular) {
         Fail "the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero bytes: $cfg"
     }
     $bytes = $null
+    if ($cmd -ceq 'doctor') {
+        # The tokens in the profile, for Hide-Secrets. One that is too short is a
+        # part of other words, and one with a character that no token has can
+        # stand in the file in another way than it is sent: doctor does not go on
+        # with such a token. In a comment neither matters.
+        foreach ($line in ($text -split "`n")) {
+            if ($line -cnotmatch '[Bb][Ee][Aa][Rr][Ee][Rr]["=: \t]+([^"'' \t\r]+)') { continue }
+            $one = $Matches[1]
+            if ($one -cmatch '\A[A-Za-z0-9._~+/=-]{12,}\z') { $script:secrets += $one }
+            elseif ($line -cnotmatch '\A[ \t]*#') {
+                Fail 'the token in the profile is not one that wireroost add makes: it is shorter than 12 characters or has characters that do not belong in a token. doctor cannot keep such a token out of what it prints: ask the owner of the server for a new one, and run the new setup command'
+            }
+        }
+    }
     # A line that begins with the UTF-8 byte order mark is not accepted: curl
     # takes the mark for a part of an option name (it skips spaces and tabs
     # before it), and what it does then depends on its version: the line is
@@ -1406,29 +1431,17 @@ switch -CaseSensitive ($cmd) {
         Show-Answer
     }
     # doctor: what an agent's machine needs to work with the server, one check
-    # after another, in the words of wireroost.sh. The token is never printed.
-    # What curl says about a profile it does not like can quote a line of it, so
-    # its messages go to a file, and only the last one about the connection is
-    # taken from there. What answers at the address has been sent the token and
-    # may send it back, so a word of an answer is printed only in the form it has
-    # to have, and never with the token in it. At the end every line goes through
+    # after another, in the words of wireroost.sh. The token is never printed,
+    # and the wrapper does not always know it: curl also takes one from a file
+    # that the profile names or from .curlrc. So nothing is printed that came
+    # from somebody else: of what the server answers only a number or one of a
+    # few words, since it has been sent the token and may send it back, and of
+    # the messages of curl, which can quote a line of the profile, only what they
+    # are about, in words of this script. They go to a file for that. What is
+    # left are names and paths of this machine, and these go through
     # Hide-Secrets.
     'doctor' {
         $script:failed = $false
-        # What Hide-Secrets takes out: the token of the profile, and a user name
-        # and password in the address. Shorter than 8 characters it is no secret,
-        # and taking it out would only spoil the words around it.
-        $script:secrets = @()
-        if ($regular) {
-            foreach ($line in ([System.IO.File]::ReadAllText($cfgPath, $utf8) -split "`n")) {
-                if ($line -match 'bearer["=: \t]+([^" \t\r]{8,})') { $script:secrets += $Matches[1] }
-            }
-        }
-        if ($base -match '\A[a-z]+://([^/?#]+)@') { $script:secrets += $Matches[1] }
-        function Hide-Secrets([string]$text) {
-            foreach ($one in $script:secrets) { $text = $text.Replace($one, '[hidden]') }
-            return $text
-        }
         # Each of these prints the line of one check.
         function Write-Pass([string]$check, [string]$text) { Write-Lines @("OK   ${check}: $(Hide-Secrets $text)") }
         function Write-Fail([string]$check, [string]$text, [string]$hint) {
@@ -1450,30 +1463,45 @@ switch -CaseSensitive ($cmd) {
             if ($script:curlCode -eq 0) { $script:answer = Get-Body }
             $script:got = "$($script:curlCode) $($script:httpCode)"
         }
-        # The error message of curl, without what may not be printed. A long
-        # hexadecimal number looks like a token, maybe one that is not in the
-        # profile itself or that curl has cut short.
-        function Get-Said {
+        # What the error message of curl is about.
+        function Get-Reason {
+            $code = "curl code $($script:curlCode)"
             $said = ''
             foreach ($line in ([System.IO.File]::ReadAllText($script:curlLog, $utf8) -split "`n")) {
-                if ($line -cmatch '\Acurl: \([0-9]*\) (.*)') { $said = $Matches[1] -creplace '[^\x20-\x7E]', '' }
+                if ($line -cmatch '\Acurl: \([0-9]*\) (.*)') { $said = $Matches[1] }
             }
-            return $said -creplace '[0-9A-Fa-f]{32,}', '[hidden]'
+            switch -CaseSensitive -Regex ($said) {
+                'expired|EXPIRED' { return "the certificate has expired ($code)" }
+                'not yet valid' { return "the certificate is not valid yet ($code)" }
+                'subject name|does not match|WRONG_PRINCIPAL' { return "the certificate is for another name ($code)" }
+                'REVOCATION|evocation' { return "it could not be found out whether the certificate was revoked ($code)" }
+                'self-signed|self signed|UNTRUSTED| issuer ' { return "this machine does not know who issued the certificate ($code)" }
+                'wrong version number|packet length|INVALID_TOKEN' { return "what answers there does not speak TLS ($code)" }
+                'refused' { return "the connection is refused ($code)" }
+                'imed out|timeout' { return "no connection in the allotted time ($code)" }
+            }
+            return $code
         }
         # Whether curl takes any certificate from the server. The option for that
         # can be in the profile, in a file that the profile names or in the
         # .curlrc of the user, under more than one name, and what curl reports
         # about the certificate (ssl_verify_result) is no proof: with Schannel on
         # Windows it is 0 also when nobody looked at it. So curl is asked to check
-        # it against a file of certificates that cannot be there: it fails then,
-        # unless it does not check. With ca-native some versions have a second
-        # source of certificates, and others do not know the option (code 2).
-        # $true when nothing is checked, $false when it is, $null when that is not
-        # clear.
+        # it against an empty file of certificates: it fails then, unless it does
+        # not check. The file has to be there, or some versions of curl refuse the
+        # call before they look at any option. With ca-native some versions have a
+        # second source of certificates, so that is switched off where curl knows
+        # the option. $true when nothing is checked, $false when it is, $null when
+        # that is not clear.
         function Test-Unchecked {
-            Invoke-Ask '/health' @('--cacert', "$tmpOut/none")
-            if ($script:curlCode -eq 0) { Invoke-Ask '/health' @('--cacert', "$tmpOut/none", '--no-ca-native') }
-            if ($script:curlCode -in @(0, 2)) { return $true }
+            # Nothing of doctor writes there.
+            [System.IO.File]::WriteAllText($tmpHdr, '')
+            Invoke-Ask '/health' @('--cacert', $tmpHdr)
+            if ($script:curlCode -eq 0) {
+                $null = & $curl -q --stderr $script:curlLog --no-ca-native --version
+                if ($LASTEXITCODE -eq 0) { Invoke-Ask '/health' @('--cacert', $tmpHdr, '--no-ca-native') }
+            }
+            if ($script:curlCode -eq 0) { return $true }
             if ($script:curlCode -in @(51, 60, 77)) { return $false }
             return $null
         }
@@ -1483,18 +1511,30 @@ switch -CaseSensitive ($cmd) {
             if ($script:curlCode -ne 0) { $what = "no answer, curl code $($script:curlCode)" }
             Write-Fail $check "the server did not answer as it should ($what)" 'Run doctor again. If it stays so, whoever runs the server finds more in its log.'
         }
-        # A word of the JSON answer; '' when it is not there, has another form than
-        # that field has, or has the token in it. In a text of somebody the quotes
-        # are escaped, so it does not look like a field.
+        # A word of the JSON answer; '' when it is not there or has another form
+        # than that field has. In a text of somebody the quotes are escaped, so it
+        # does not look like a field. Of a version only the three numbers are
+        # taken: too short to have a token in them. The name in you is for
+        # comparing and is not printed.
         function Get-Field([string]$name) {
             if ($script:answer -cnotmatch ('(?s).*[{,]"' + $name + '":"([A-Za-z0-9.+/:-]*)"')) { return '' }
             $value = $Matches[1]
-            $form = ''
-            if ($name -ceq 'disk') { $form = '\A(ok|low|full)\z' }
-            elseif ($name -ceq 'version') { $form = '\A(?=.{1,32}\z)[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?\z' }
-            elseif ($name -ceq 'you') { $form = '\A[a-z0-9-]{1,64}(/[a-z0-9-]{1,64})?\z' }
-            if ($value -cnotmatch $form -or (Hide-Secrets $value) -cne $value -or $value -cmatch '[0-9A-Fa-f]{64}') { return '' }
+            if ($name -ceq 'disk' -and $value -cnotin @('ok', 'low', 'full')) { return '' }
+            if ($name -ceq 'version') {
+                if ($value.Length -gt 32 -or $value -cnotmatch '\A([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})([-+][0-9A-Za-z.+-]+)?\z') { return '' }
+                return $Matches[1]
+            }
+            if ($name -ceq 'you' -and ($value -cnotmatch '\A[a-z0-9-]{1,64}(/[a-z0-9-]{1,64})?\z' -or (Hide-Secrets $value) -cne $value)) { return '' }
             return $value
+        }
+        # The address as it is printed: without a user name, a password and
+        # parameters. WIREROOST_URL can hold anything.
+        $shown = 'the address in WIREROOST_URL'
+        if ($base -cmatch '\Ahttps?://[\x21-\x7E]+\z') {
+            $null = $base -cmatch '\A(https?://)([^/?#]*@)?([^?#]*)'
+            $login = ''
+            if ($Matches[2]) { $login = '[hidden]@' }
+            $shown = $Matches[1] + $login + $Matches[3]
         }
         $setup = 'run the setup command that wireroost add printed for this participant again'
 
@@ -1530,37 +1570,37 @@ switch -CaseSensitive ($cmd) {
             if ($http -ceq '200' -and $line -cmatch '\A\{.*"status":"ok"') {
                 $reached = $true
                 $disk = Get-Field 'disk'
-                if ($disk) { Write-Pass 'server' "$base works, disk $disk" } else { Write-Odd 'server' }
+                if ($disk) { Write-Pass 'server' "$shown works, disk $disk" } else { Write-Odd 'server' }
             } elseif ($http -ceq '503' -and $line -cmatch '\A\{.*"status":"unavailable"') {
                 $reached = $true
-                Write-Fail 'server' "$base answers, but its database does not (HTTP 503)" 'Whoever runs the server finds the reason in its log.'
+                Write-Fail 'server' "$shown answers, but its database does not (HTTP 503)" 'Whoever runs the server finds the reason in its log.'
             } elseif ($http -ceq '200') {
-                Write-Fail 'server' "what answers at $base is not a WireRoost server" "Check the address in the profile, the port too, or $setup."
+                Write-Fail 'server' "what answers at $shown is not a WireRoost server" "Check the address in the profile, the port too, or $setup."
             } elseif ($http -cmatch '\A3') {
-                Write-Fail 'server' "$base sends the caller to another address (HTTP $http)" 'Put the address it leads to into the profile; often that is the same one with https://.'
+                Write-Fail 'server' "$shown sends the caller to another address (HTTP $http)" 'Put the address it leads to into the profile; often that is the same one with https://.'
             } elseif ($http -cmatch '\A5') {
-                Write-Fail 'server' "what answers at $base has no server behind it (HTTP $http)" 'Check that the server runs: wireroost health on its machine. The answer comes from a proxy in front of it.'
+                Write-Fail 'server' "what answers at $shown has no server behind it (HTTP $http)" 'Check that the server runs: wireroost health on its machine. The answer comes from a proxy in front of it.'
             } else {
                 # A server from before GET /health.
                 $reached = $true
-                Write-Pass 'server' "$base answers"
+                Write-Pass 'server' "$shown answers"
             }
         } elseif ($code -in @(5, 6)) {
-            Write-Fail 'server' "the name in $base is not known here: $(Get-Said)" 'Check the address in the profile, or use the IP address of the server.'
+            Write-Fail 'server' "the name in $shown is not known here, or that of a proxy" 'Check the address in the profile, or use the IP address of the server.'
         } elseif ($code -eq 28 -and $script:connected -cnotin @('', '0')) {
-            Write-Fail 'server' "$base takes the connection and does not answer" 'Check the address, the port too, and on the machine of the server: wireroost health.'
+            Write-Fail 'server' "$shown takes the connection and does not answer" 'Check the address, the port too, and on the machine of the server: wireroost health.'
         } elseif ($code -in @(7, 28)) {
-            Write-Fail 'server' "$base is unreachable: $(Get-Said)" 'Check the address, that the server runs (wireroost health on its machine) and that no firewall is in between.'
+            Write-Fail 'server' "$shown is unreachable: $(Get-Reason)" 'Check the address, that the server runs (wireroost health on its machine) and that no firewall is in between.'
         } elseif ($code -in @(1, 2, 3, 4, 26)) {
-            Write-Fail 'server' "curl does not take the address or a line of the profile, so nothing was sent (curl code $code)" "Look at $base and at the lines of the profile, or $setup."
+            Write-Fail 'server' "curl does not take the address or a line of the profile, so nothing was sent (curl code $code)" "Look at $shown and at the lines of the profile, or $setup."
         } elseif ($code -in @(35, 51, 53, 54, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91)) {
-            Write-Pass 'server' "$base takes connections"
+            Write-Pass 'server' "$shown takes connections"
             $hint = 'Install the root certificate of the server''s certificate authority on this machine, or name it in the profile: cacert = "/path/to/root.crt". A clock that is wrong has the same effect.'
             if ($code -eq 35) { $hint = 'Check that HTTPS is what is spoken at this address: the server itself speaks plain HTTP, and HTTPS comes from a proxy in front of it.' }
-            Write-Fail 'tls' "no secure connection: $(Get-Said)" $hint
+            Write-Fail 'tls' "no secure connection: $(Get-Reason)" $hint
             $tls = @()
         } else {
-            Write-Fail 'server' "the connection to $base broke: $(Get-Said)" 'Check the address, and what is between this machine and the server.'
+            Write-Fail 'server' "the connection to $shown broke (curl code $code)" 'Check the address, and what is between this machine and the server.'
         }
         if (-not $reached) {
             Write-Skip 'needs a connection to the server' ($tls + @('version', 'token', 'clock', 'wrapper'))
@@ -1604,8 +1644,9 @@ switch -CaseSensitive ($cmd) {
             $now = Get-Field 'now'; $you = Get-Field 'you'
             if (-not $you) { Write-Odd 'token' }
             elseif ($haveProfile -and $you -cne $profileName) {
-                Write-Fail 'token' "the server takes it, but it is the token of $you and not of $profileName" "Two profiles were mixed up: $setup."
-            } else { Write-Pass 'token' "the server knows it as $you" }
+                Write-Fail 'token' "the server takes it, but it is the token of somebody else and not of $profileName" "Two profiles were mixed up: $setup."
+            } elseif ($haveProfile) { Write-Pass 'token' "the server knows it as $profileName" }
+            else { Write-Pass 'token' 'the server knows it' }
         } elseif ($script:got -ceq '0 401') {
             if ($script:answer -cmatch 'missing header') {
                 Write-Fail 'token' 'the profile sends none (HTTP 401)' "It has no line header = `"Authorization: Bearer ...`" in the right form: $setup."
@@ -1642,7 +1683,7 @@ switch -CaseSensitive ($cmd) {
         } elseif ([string]::Equals([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($own)), [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($tmpOut)), [StringComparison]::Ordinal)) {
             Write-Pass 'wrapper' "$own is the one the server gives"
         } else {
-            Write-Fail 'wrapper' "$own is not the one the server gives" "Replace it: $curl -fsS -o `"$own`" $base/client/wireroost.ps1, or $setup."
+            Write-Fail 'wrapper' "$own is not the one the server gives" "Replace it: $curl -fsS -o `"$own`" $shown/client/wireroost.ps1, or $setup."
         }
         Stop-Doctor
     }

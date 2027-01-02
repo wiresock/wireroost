@@ -21,6 +21,11 @@ configuration.
   TLS, the version, the token, the clock and the wrapper itself, a line for each with a hint where
   something is wrong.
 
+### Changed
+
+- The client wrappers no longer repeat a profile name or a path in `WIREROOST_CURL_CONFIG` that leads to
+  no profile: a token given in its place ended up in the error.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

@@ -134,11 +134,12 @@ cannot compute one, when another program puts a file there while it is saved, wh
 hard links or no program that makes them, when it is killed in the middle of the file, and with
 names that would lead out of the directory. One is about `doctor`: every check passing and failing,
 with a profile that others can read, a token nobody has and one of somebody else, servers that are
-unreachable, silent, older or not WireRoost, or that send the token back (stand-ins answer for them),
-a clock that is wrong, a time that is none, a changed wrapper, also by a zero byte, and HTTPS with a
-certificate that is not known, one that the profile names and a check that is switched off in each
-place that curl reads, also with a curl that reports nothing about it, as the one of Windows does
-(made with `openssl`; without it the scenario is marked `skip`).
+unreachable, silent, older or not WireRoost, or that send the token back, also one that curl takes
+from elsewhere (stand-ins answer for them), a clock that is wrong, a time that is none, a changed
+wrapper, also by a zero byte, and HTTPS with a certificate that is not known, one that the profile
+names and a check that is switched off in each place that curl reads, also with a stand-in for curl
+that does what the one of Windows does (made with `openssl`; without it the scenario is marked
+`skip`).
 The eleventh is about a participant
 with `--chats`: what works in its chats, the `403` elsewhere, nothing about other chats in the
 lists, and a chat taken away during a wait. The third scenario of each wrapper

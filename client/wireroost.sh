@@ -182,9 +182,19 @@ EOF
 # looks for the profile and the address. What is wrong there is an answer of
 # doctor and not an error; without them there is nothing more to check.
 step=''
+# hide TEXT — the text without what doctor must not print, in $hidden: the
+# tokens in $secrets, and whatever has the form of a token of this server.
+secrets=()
+hide() {
+  local LC_ALL=C one token='[0-9A-Fa-f]{64,}'
+  hidden=$1
+  for one in ${secrets[@]+"${secrets[@]}"}; do hidden=${hidden//"$one"/[hidden]}; done
+  while [[ $hidden =~ $token ]]; do one=${BASH_REMATCH[0]}; hidden=${hidden//"$one"/[hidden]}; done
+}
 die() {
   if [ "$step" = profile ]; then
-    echo "FAIL profile: $*"
+    hide "$*"
+    echo "FAIL profile: $hidden"
     local check
     for check in server version token clock wrapper; do
       echo "SKIP $check: needs a profile"
@@ -269,19 +279,22 @@ case "$cmd" in
     done ;;
 esac
 if [ "$cmd" = doctor ]; then
-  [ $# -eq 0 ] || die "doctor: unexpected argument $1"
+  # The argument is not repeated: it may be a token.
+  [ $# -eq 0 ] || die "doctor: takes no argument but --json"
   step=profile
 fi
 
+# A name or a path that leads to no profile is not repeated in the error: a
+# token that was given in its place would end up in a log.
 if [ "$have_profile" -eq 1 ]; then
   valid_name "$profile" || die "$profile_from: a participant name is expected, such as win/builder: 1-64 characters [a-z0-9-], at most one /"
   [ -n "${HOME:-}" ] || die "the directory of the profiles is unknown: the home directory of this user is not set"
   cfg="$HOME/.config/wireroost/${profile//\//_}.curl"
-  { [ -f "$cfg" ] && [ -r "$cfg" ]; } || die "cannot read the profile $profile: $cfg. Check the name, or run the setup command that wireroost add printed for this participant"
+  { [ -f "$cfg" ] && [ -r "$cfg" ]; } || die "cannot read the profile that $profile_from names: $HOME/.config/wireroost has no such file, or it is not readable. Check the name, or run the setup command that wireroost add printed for this participant"
 else
   cfg=${WIREROOST_CURL_CONFIG:-}
   [ -n "$cfg" ] || die "no profile is selected: pass --profile NAME before the command (or set WIREROOST_PROFILE, or WIREROOST_CURL_CONFIG)"
-  { [ -r "$cfg" ] && [ ! -d "$cfg" ]; } || die "cannot read the curl profile: $cfg"
+  { [ -r "$cfg" ] && [ ! -d "$cfg" ]; } || die "cannot read the curl profile: WIREROOST_CURL_CONFIG names no file that can be read"
 fi
 # A path in WIREROOST_CURL_CONFIG may lead to something that is not a regular
 # file: a bash process substitution, a named pipe. What is read from there is
@@ -344,10 +357,29 @@ has_zero_byte() {
   local LC_ALL=C before
   IFS= read -r -d '' before < "$cfg"
 }
+# learn_secrets — the tokens in the profile, for hide. One that is too short
+# is a part of other words, and one with a character that no token has can
+# stand in the file in another way than it is sent: doctor does not go on with
+# such a token. In a comment neither matters.
+learn_secrets() {
+  local LC_ALL=C line one
+  local bearer='[Bb][Ee][Aa][Rr][Ee][Rr]["=:'$' \t'']+([^"'$'\' \t\r'']+)' comment='^['$' \t'']*#'
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ $bearer ]] || continue
+    one=${BASH_REMATCH[1]}
+    case "$one" in
+      *[!A-Za-z0-9._~+/=-]*) ;;
+      *) if [ "${#one}" -ge 12 ]; then secrets[${#secrets[@]}]=$one; continue; fi ;;
+    esac
+    [[ $line =~ $comment ]] ||
+      die "the token in the profile is not one that wireroost add makes: it is shorter than 12 characters or has characters that do not belong in a token. doctor cannot keep such a token out of what it prints: ask the owner of the server for a new one, and run the new setup command"
+  done < "$cfg"
+}
 if [ "$regular" -eq 1 ]; then
   if has_zero_byte; then
     die "the profile contains a zero byte, as a file saved as UTF-16 does: save the file as UTF-8 without zero bytes: $cfg"
   fi
+  [ "$cmd" != doctor ] || learn_secrets
   scan_profile
   if [ "$marked_start" -eq 1 ]; then
     die "the profile starts with a UTF-8 byte order mark, which curl does not accept: save the file as UTF-8 without a byte order mark: $cfg"
@@ -1139,36 +1171,16 @@ case "$cmd" in
     ;;
 
   # doctor — what an agent's machine needs to work with the server, one check
-  # after another. The token is never printed. What curl says about a profile
-  # it does not like can quote a line of it, so its messages go to a file, and
-  # only the last one about the connection is taken from there. What answers at
-  # the address has been sent the token and may send it back, so a word of an
-  # answer is printed only in the form it has to have, and never with the token
-  # in it. At the end every line goes through hide.
+  # after another. The token is never printed, and the wrapper does not always
+  # know it: curl also takes one from a file that the profile names or from
+  # .curlrc. So nothing is printed that came from somebody else: of what the
+  # server answers only a number or one of a few words, since it has been sent
+  # the token and may send it back, and of the messages of curl, which can
+  # quote a line of the profile, only what they are about, in words of this
+  # script. They go to a file for that. What is left are names and paths of
+  # this machine, and these go through hide.
   doctor)
     failed=0
-    # learn_secrets — what hide takes out: the token of the profile, and a user
-    # name and password in the address. Read by the shell itself, as in
-    # scan_profile. Shorter than 8 characters it is no secret, and taking it
-    # out would only spoil the words around it.
-    secrets=()
-    learn_secrets() {
-      local LC_ALL=C line one
-      local bearer='[Bb][Ee][Aa][Rr][Ee][Rr]["=:'$' \t'']+([^"'$' \t\r'']+)' login='^[A-Za-z]+://([^/?#]+)@'
-      while IFS= read -r line || [ -n "$line" ]; do
-        if [[ $line =~ $bearer ]]; then
-          one=${BASH_REMATCH[1]}
-          [ "${#one}" -lt 8 ] || secrets[${#secrets[@]}]=$one
-        fi
-      done < "$cfg"
-      if [[ $base =~ $login ]]; then secrets[${#secrets[@]}]=${BASH_REMATCH[1]}; fi
-    }
-    # hide TEXT — the text without the secrets, in $hidden.
-    hide() {
-      local LC_ALL=C one
-      hidden=$1
-      for one in ${secrets[@]+"${secrets[@]}"}; do hidden=${hidden//"$one"/[hidden]}; done
-    }
     # Each of these prints the line of one check.
     pass() { hide "$2"; echo "OK   $1: $hidden" || failed=1; }
     fail() { failed=1; hide "$2"; echo "FAIL $1: $hidden"; hide "$3"; echo "     $hidden"; }
@@ -1180,27 +1192,43 @@ case "$cmd" in
     # ask PATH [curl arguments...] — one request. Its messages are not printed:
     # the line of the check says what is wrong.
     ask() { call GET "$@" 2>/dev/null; }
-    # said — the error message of curl, without what may not be printed. A long
-    # hexadecimal number looks like a token, maybe one that is not in the
-    # profile itself or that curl has cut short.
+    # said — what the error message of curl is about, in $reason.
     said() {
-      sed -n 's/^curl: ([0-9]*) //p' "$curl_log" | tail -n 1 | LC_ALL=C tr -cd '[:print:]' |
-        LC_ALL=C sed -E 's/[0-9A-Fa-f]{32,}/[hidden]/g'
+      local LC_ALL=C line
+      reason="curl code $curl_code"
+      line=$(sed -n 's/^curl: ([0-9]*) //p' "$curl_log" | tail -n 1)
+      case "$line" in
+        *expired*|*EXPIRED*) reason="the certificate has expired" ;;
+        *'not yet valid'*) reason="the certificate is not valid yet" ;;
+        *'subject name'*|*'does not match'*|*WRONG_PRINCIPAL*) reason="the certificate is for another name" ;;
+        *REVOCATION*|*evocation*) reason="it could not be found out whether the certificate was revoked" ;;
+        *'self-signed'*|*'self signed'*|*UNTRUSTED*|*' issuer '*) reason="this machine does not know who issued the certificate" ;;
+        *'wrong version number'*|*'packet length'*|*INVALID_TOKEN*) reason="what answers there does not speak TLS" ;;
+        *refused*) reason="the connection is refused" ;;
+        *'imed out'*|*timeout*) reason="no connection in the allotted time" ;;
+        *) return 0 ;;
+      esac
+      reason="$reason (curl code $curl_code)"
     }
     # unchecked — whether curl takes any certificate from the server. The
     # option for that can be in the profile, in a file that the profile names
     # or in the .curlrc of the user, under more than one name, and what curl
     # reports about the certificate (ssl_verify_result) is no proof: with
     # Schannel on Windows it is 0 also when nobody looked at it. So curl is
-    # asked to check it against a file of certificates that cannot be there: it
-    # fails then, unless it does not check. With ca-native some versions have a second
-    # source of certificates, and others do not know the option (code 2).
-    # Returns 0 when nothing is checked, 1 when it is, 2 when that is not clear.
+    # asked to check it against an empty file of certificates: it fails then,
+    # unless it does not check. The file has to be there, or some versions of
+    # curl refuse the call before they look at any option. With ca-native some
+    # versions have a second source of certificates, so that is switched off
+    # where curl knows the option. Returns 0 when nothing is checked, 1 when it
+    # is, and 2 when that is not clear.
     unchecked() {
-      ask /health --cacert "$tmp/none"
-      [ "$curl_code" != 0 ] || ask /health --cacert "$tmp/none" --no-ca-native
+      hdr=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
+      ask /health --cacert "$hdr"
+      if [ "$curl_code" = 0 ] && curl -q --no-ca-native --version >/dev/null 2>&1; then
+        ask /health --cacert "$hdr" --no-ca-native
+      fi
       case "$curl_code" in
-        0|2) return 0 ;;
+        0) return 0 ;;
         51|60|77) return 1 ;;
         *) return 2 ;;
       esac
@@ -1213,23 +1241,33 @@ case "$cmd" in
         "Run doctor again. If it stays so, whoever runs the server finds more in its log."
     }
     # field NAME — a word of the JSON answer, in $value; empty when it is not
-    # there, has another form than that field has, or has the token in it. In
-    # a text of somebody the quotes are escaped, so it does not look like a
-    # field.
+    # there or has another form than that field has. In a text of somebody the
+    # quotes are escaped, so it does not look like a field. Of a version only
+    # the three numbers are taken: too short to have a token in them. The name
+    # in you is for comparing and is not printed.
     field() {
-      local LC_ALL=C number='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' token='[0-9A-Fa-f]{64}'
+      local LC_ALL=C number='^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})([-+][0-9A-Za-z.+-]+)?$'
       value=$(sed -n 's/.*[{,]"'"$1"'":"\([A-Za-z0-9.+/:-]*\)".*/\1/p' "$tmp")
       case "$1" in
         disk) case "$value" in ok|low|full) ;; *) value='' ;; esac ;;
-        version) { [ "${#value}" -le 32 ] && [[ $value =~ $number ]]; } || value='' ;;
-        you) valid_name "$value" || value='' ;;
+        version) if [ "${#value}" -le 32 ] && [[ $value =~ $number ]]; then value=${BASH_REMATCH[1]}; else value=''; fi ;;
+        you)
+          hide "$value"
+          { valid_name "$value" && [ "$hidden" = "$value" ]; } || value='' ;;
       esac
-      hide "$value"
-      if [ "$hidden" != "$value" ] || [[ $value =~ $token ]]; then value=''; fi
     }
+    # The address as it is printed: without a user name, a password and
+    # parameters. WIREROOST_URL can hold anything.
+    shown="the address in WIREROOST_URL"
+    if valid_url "$base"; then
+      where=${base#*://}; where=${where%%[?#]*}
+      place=${where%%/*}
+      shown="${base%%://*}://"
+      case "$place" in *@*) shown="${shown}[hidden]@" ;; esac
+      shown=$shown${place##*@}${where#"$place"}
+    fi
     curl_log=$(mktemp "${TMPDIR:-/tmp}/wireroost.XXXXXX") || die "could not create a temporary file"
     setup="run the setup command that wireroost add printed for this participant again"
-    [ "$regular" -eq 0 ] || learn_secrets
 
     if [ "$regular" -eq 0 ]; then
       fail profile "$cfg is not a regular file, and what is read from it is gone after one request" \
@@ -1255,46 +1293,48 @@ case "$cmd" in
         case "$http_code $line" in
           '200 {'*'"status":"ok"'*)
             reached=1; field disk
-            if [ -n "$value" ]; then pass server "$base works, disk $value"; else odd server; fi ;;
+            if [ -n "$value" ]; then pass server "$shown works, disk $value"; else odd server; fi ;;
           '503 {'*'"status":"unavailable"'*)
             reached=1
-            fail server "$base answers, but its database does not (HTTP 503)" \
+            fail server "$shown answers, but its database does not (HTTP 503)" \
               "Whoever runs the server finds the reason in its log." ;;
           200*)
-            fail server "what answers at $base is not a WireRoost server" \
+            fail server "what answers at $shown is not a WireRoost server" \
               "Check the address in the profile, the port too, or $setup." ;;
           3*)
-            fail server "$base sends the caller to another address (HTTP $http_code)" \
+            fail server "$shown sends the caller to another address (HTTP $http_code)" \
               "Put the address it leads to into the profile; often that is the same one with https://." ;;
           5*)
-            fail server "what answers at $base has no server behind it (HTTP $http_code)" \
+            fail server "what answers at $shown has no server behind it (HTTP $http_code)" \
               "Check that the server runs: wireroost health on its machine. The answer comes from a proxy in front of it." ;;
           # A server from before GET /health.
-          *) reached=1; pass server "$base answers" ;;
+          *) reached=1; pass server "$shown answers" ;;
         esac ;;
       5|6)
-        fail server "the name in $base is not known here: $(said)" \
+        fail server "the name in $shown is not known here, or that of a proxy" \
           "Check the address in the profile, or use the IP address of the server." ;;
       7|28)
         if [ "$curl_code" = 28 ] && [ "${connected:-0}" != 0 ]; then
-          fail server "$base takes the connection and does not answer" \
+          fail server "$shown takes the connection and does not answer" \
             "Check the address, the port too, and on the machine of the server: wireroost health."
         else
-          fail server "$base is unreachable: $(said)" \
+          said
+          fail server "$shown is unreachable: $reason" \
             "Check the address, that the server runs (wireroost health on its machine) and that no firewall is in between."
         fi ;;
       1|2|3|4|26)
         fail server "curl does not take the address or a line of the profile, so nothing was sent (curl code $curl_code)" \
-          "Look at $base and at the lines of the profile, or $setup." ;;
+          "Look at $shown and at the lines of the profile, or $setup." ;;
       35|51|53|54|58|59|60|66|77|80|82|83|90|91)
-        pass server "$base takes connections"
+        pass server "$shown takes connections"
         hint="Install the root certificate of the server's certificate authority on this machine, or name it in the profile: cacert = \"/path/to/root.crt\". A clock that is wrong has the same effect."
         [ "$curl_code" != 35 ] ||
           hint="Check that HTTPS is what is spoken at this address: the server itself speaks plain HTTP, and HTTPS comes from a proxy in front of it."
-        fail tls "no secure connection: $(said)" "$hint"
+        said
+        fail tls "no secure connection: $reason" "$hint"
         tls='' ;;
       *)
-        fail server "the connection to $base broke: $(said)" \
+        fail server "the connection to $shown broke (curl code $curl_code)" \
           "Check the address, and what is between this machine and the server." ;;
     esac
     if [ "$reached" -eq 0 ]; then
@@ -1346,9 +1386,10 @@ case "$cmd" in
         field now; now=$value; field you; you=$value
         if [ -z "$you" ]; then odd token
         elif [ "$have_profile" -eq 1 ] && [ "$you" != "$profile" ]; then
-          fail token "the server takes it, but it is the token of $you and not of $profile" \
+          fail token "the server takes it, but it is the token of somebody else and not of $profile" \
             "Two profiles were mixed up: $setup."
-        else pass token "the server knows it as $you"
+        elif [ "$have_profile" -eq 1 ]; then pass token "the server knows it as $profile"
+        else pass token "the server knows it"
         fi ;;
       '0 401')
         if grep -q 'missing header' "$tmp"; then
@@ -1394,7 +1435,7 @@ case "$cmd" in
         0) pass wrapper "$own is the one the server gives" ;;
         1)
           fail wrapper "$own is not the one the server gives" \
-            "Replace it: curl -fsS -o \"$own\" $base/client/wireroost.sh, or $setup." ;;
+            "Replace it: curl -fsS -o \"$own\" $shown/client/wireroost.sh, or $setup." ;;
         *)
           fail wrapper "$own could not be compared with the one the server gives" \
             "Check that the program cmp is installed (in the package diffutils)." ;;

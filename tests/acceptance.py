@@ -5515,7 +5515,7 @@ class TlsFront:
 
 
 class Scripted:
-    """A server whose answer to each path is given: (status, body), by the path without its parameters."""
+    """A server whose answer to each path is given: (status, body) or what makes it, by the path without its parameters."""
 
     def __init__(self, answers):
         outer = self
@@ -5523,7 +5523,8 @@ class Scripted:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                status, body = outer.answers.get(self.path.split("?")[0], (404, b'{"error":"not found"}'))
+                answer = outer.answers.get(self.path.split("?")[0], (404, b'{"error":"not found"}'))
+                status, body = answer() if callable(answer) else answer
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -5558,6 +5559,14 @@ def doctor_said(out):
             assert line.startswith("     ") and len(line) > 20 and found[last] == "FAIL" and "\n" not in text[last], out
             text[last] += "\n" + line
     return found, text
+
+
+UNREADABLE_PATH = "cannot read the curl profile: WIREROOST_CURL_CONFIG names no file that can be read"
+
+
+def no_such_profile(folder, named_by="--profile"):
+    return (f"cannot read the profile that {named_by} names: {folder} has no such file, or it is not readable. Check the "
+            "name, or run the setup command that wireroost add printed for this participant")
 
 
 @scenario("Wrapper {w}: doctor checks the profile and its permissions, the server, TLS, the version, the token, the "
@@ -5605,7 +5614,7 @@ def e_wrapper_doctor(srv, w):
     assert doctor("--json") == (found, text)
     assert srv.client(me).inbox_brief() == before, "doctor acknowledges nothing"
     rc, out, err = w.run_in(home, "--profile", me, "doctor", "now")
-    assert rc == 1 and out == "" and "doctor: unexpected argument now" in err, (rc, out, err)
+    assert rc == 1 and out == "" and "doctor: takes no argument but --json" in err, (rc, out, err)
     # The older way, by the path of a file; its name says nothing about whose it is.
     found, text = doctor(name=None, env={"WIREROOST_CURL_CONFIG": profile})
     assert found == results(ok=ALL), text
@@ -5617,7 +5626,7 @@ def e_wrapper_doctor(srv, w):
         assert found == results(ok=ALL[1:], fail=ALL[:1]) and f'chmod 600 "{profile}"' in text["profile"], text
         assert "run doctor again" in text["profile"], text
     # No profile to go by.
-    for name, env, say in (("mac/new", None, "cannot read the profile mac/new"), (None, None, "no profile is selected"),
+    for name, env, say in (("mac/new", None, no_such_profile(w.profile_dir(home))), (None, None, "no profile is selected"),
                            ("../x", None, "a participant name is expected")):
         found, text = doctor(name=name, env=env)
         assert found == results(fail=ALL[:1], skip=ALL[1:]) and say in text["profile"], text
@@ -5638,6 +5647,29 @@ def e_wrapper_doctor(srv, w):
     found, text = doctor()
     assert found == results(ok=ALL) and url.replace("//", "//[hidden]@") in text["server"], text
 
+    # A token in the wrong place, of any form: what was given is not repeated.
+    short, long_one = "s3cret7", "a-token-of-another-form"
+    secrets_of_all += [short, long_one]
+    write()
+    for word in (srv.tokens[me], short, long_one, odd_token):
+        for name, env in ((word, None), (None, {"WIREROOST_PROFILE": word}), (None, {"WIREROOST_CURL_CONFIG": word})):
+            found, text = doctor(name=name, env=env)
+            assert found == results(fail=ALL[:1], skip=ALL[1:]), text
+        rc, out, err = w.run_in(home, "--profile", me, "doctor", word)
+        assert rc == 1 and word not in out + err, (rc, out, err)
+        found, text = doctor(env={"WIREROOST_URL": word})
+        assert found["server"] == "FAIL" and "the address in WIREROOST_URL" in text["server"], text
+    found, text = doctor(env={"WIREROOST_URL": url.replace("//", "//somebody:a-password@")})
+    assert found == results(ok=ALL) and "[hidden]@" in text["server"], text
+    # A token that cannot be told from other words, or that stands in the file in another way than it is sent.
+    for token in (short, "elevenchars", 'quoted\\"token-of-many', "slashed\\\\token-of-many"):
+        write(token=token)
+        found, text = doctor()
+        assert found == results(fail=ALL[:1], skip=ALL[1:]) and "the token in the profile is not one" in text["profile"], text
+        assert token not in text["profile"], text
+    write(more="# Bearer of news\n  # Bearer s3cret7\n")           # in a comment it is not in use
+    assert doctor()[0] == results(ok=ALL)
+
     # The token: one nobody has, none, and one of somebody else.
     write(token="no-such-token")
     found, text = doctor()
@@ -5650,7 +5682,7 @@ def e_wrapper_doctor(srv, w):
     write(token=srv.tokens["lab/tester"])
     found, text = doctor()
     assert found == results(ok=[n for n in ALL if n != "token"], fail=["token"]), text
-    assert "the token of lab/tester and not of mac/reviewer" in text["token"], text
+    assert "the token of somebody else and not of mac/reviewer" in text["token"], text
 
     # The server: nobody listens, a name that does not exist, one that says nothing, and somebody else.
     down = results(ok=ALL[:1], fail=["server"], skip=ALL[2:])
@@ -5689,7 +5721,7 @@ def e_wrapper_doctor(srv, w):
         return 200, json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
 
     healthy = told({"disk": "ok", "schema": 2, "status": "ok", "version": "9.9.9"})
-    good = {"/health": healthy, "/version": told(everything), "/agents": agents(), wrapper_path: (200, script)}
+    good = {"/health": healthy, "/version": told(everything), "/agents": agents, wrapper_path: (200, script)}
     there = Scripted(good)
     try:
         write(address=there.url)
@@ -5712,7 +5744,7 @@ def e_wrapper_doctor(srv, w):
             assert found == results(ok=[n for n in ALL if n not in fails + skips], fail=fails, skip=skips), (changes, text)
             assert say in text[fails[0]], (say, text)
         # A server that sends the token back in a word that doctor prints: it was given the token.
-        mine, body = srv.tokens[me], lambda path: json.loads(good[path][1])
+        mine, body = srv.tokens[me], lambda path: json.loads((agents() if path == "/agents" else good[path])[1])
         for path, name, check in (("/health", "disk", "server"), ("/health", "version", None), ("/version", "version", "version"),
                                   ("/version", "product", "version"), ("/agents", "you", "token"), ("/agents", "now", "clock")):
             for said in (mine, "1.2.3-" + mine, mine.upper(), "win/" + mine):
@@ -5721,6 +5753,26 @@ def e_wrapper_doctor(srv, w):
                 assert mine.upper() not in "".join(text.values()), text
                 skips = ["clock"] if check == "token" else []
                 assert found == results(ok=[n for n in ALL if n not in [check] + skips], fail=[check], skip=skips), (name, said, text)
+        # A token that the wrapper does not know: curl takes it from a file that the profile names, or from .curlrc.
+        aside = os.path.join(home, "aside.curl")
+        with open(profile, "w") as f:
+            f.write(f'# wireroost-url: {there.url}\nconfig = "{aside}"\n')
+        rc_file = os.path.join(home, ".curlrc")
+        for path_of_it in (aside, rc_file):
+            for token in (short, long_one, mine):
+                for stale in (aside, rc_file):
+                    with open(stale, "w") as f:
+                        f.write(f'header = "Authorization: Bearer {token}"\n' if stale == path_of_it else "")
+                for path, name, before in (("/agents", "you", ""), ("/version", "version", "1.2.3-"), ("/health", "disk", "")):
+                    there.answers = {**good, path: told({**body(path), name: before + token})}
+                    doctor()                                           # it looks for all the tokens in what is printed
+                    doctor(name=None, env={"WIREROOST_CURL_CONFIG": profile})
+        there.answers = good
+        with open(aside, "w") as f:
+            f.write(f"{long_one}\n")                                   # a line that curl quotes
+        doctor()
+        os.remove(rc_file)
+        write(address=there.url)
         # Words that are not the token and not what belongs there.
         for path, name, said, check in (("/health", "disk", "fine", "server"), ("/version", "version", "1.2", "version"),
                                         ("/version", "version", "1.2.3-" + "a" * 40, "version"), ("/agents", "you", "A/B", "token")):
@@ -5781,13 +5833,24 @@ def e_wrapper_doctor(srv, w):
         found, text = doctor()
         assert found == results(ok=ALL, fail=["tls"], names=TLS) and "insecure" in text["tls"], text
         # Switched off in each place that curl reads and under each name, with a certificate that is good.
-        # This curl says about every certificate that it is fine, as the one of Windows does.
+        # This curl does two things as the one of Windows: it says about every certificate that it is fine, and it
+        # refuses a file of certificates that is not there. With OLD_CURL it does not know ca-native.
         like_windows = os.path.join(home, "like-windows")
         os.mkdir(like_windows)
         with open(os.path.join(like_windows, "curl"), "w") as f:
-            f.write(f"#!/bin/bash\nexec {shlex.quote(shutil.which('curl'))} \"${{@//%{{ssl_verify_result\\}}/0}}\"\n")
+            f.write(f"""#!/bin/bash
+last=
+for arg; do
+  if [ "$last" = --stderr ]; then exec 2>"$arg"; fi
+  if [ "$last" = --cacert ] && [ ! -f "$arg" ]; then echo "curl: option --cacert: is badly used here" >&2; exit 2; fi
+  if [ "$arg" = --no-ca-native ] && [ -n "$OLD_CURL" ]; then echo "curl: option $arg: is unknown" >&2; exit 2; fi
+  last=$arg
+done
+exec {shlex.quote(shutil.which('curl'))} "${{@//%{{ssl_verify_result\\}}/0}}"
+""")
         os.chmod(f.name, 0o755)
         env = {"PATH": like_windows + os.pathsep + os.environ["PATH"]}
+        old = {**env, "OLD_CURL": "1"}
         good_one, aside = f'cacert = "{front.cert}"\n', os.path.join(home, "aside.curl")
         for more, rc_file, nested in (("insecure\n", "", ""), ("-k\n", "", ""), ("-sk\n", "", ""), ("--insecure\n", "", ""),
                                       ("", "insecure\n", ""), (f'config = "{aside}"\n', "", "insecure\n")):
@@ -5797,9 +5860,12 @@ def e_wrapper_doctor(srv, w):
                     f.write(content)
             found, text = doctor(env=env)
             assert found == results(ok=ALL, fail=["tls"], names=TLS) and "is not checked" in text["tls"], (more, rc_file, text)
-        write(address=front.url, more=good_one + "insecure\nno-insecure\n")
-        found, text = doctor(env=env)
-        assert found == results(ok=TLS, names=TLS), text
+            assert doctor(env=old) == (found, text)
+        for more in ("", "insecure\nno-insecure\n"):
+            write(address=front.url, more=good_one + more)
+            for one in (None, env, old):
+                found, text = doctor(env=one)
+                assert found == results(ok=TLS, names=TLS), text
     finally:
         front.close()
 
@@ -7384,12 +7450,12 @@ def e_wrappers_agree(srv):
     assert same("status", "working", "comparing", "the two wrappers", times=True) == (0, f"Status of {me}: working.\n", "")
     assert same("ack", chat, str(ids[-2])) == (0, f"Acknowledged up to #{ids[-2]} in {chat}.\n", "")
     # doctor says the same but for the name of the script, whatever it finds.
-    for url, token in ((None, None), ("http://127.0.0.1:1", None), (None, "WIREROOST_CURL_CONFIG")):
+    for url, token in ((None, None), ("http://127.0.0.1:1", None), (None, "nobody-has-this-token"), (None, "nobody")):
         stranger = os.path.join(srv.dir, "stranger.curl")
         with open(stranger, "w") as f:
-            f.write('header = "Authorization: Bearer nobody"\n')
+            f.write(f'header = "Authorization: Bearer {token}"\n')
         os.chmod(stranger, 0o644)
-        said = [w.run(me, "doctor", url=url, env={token: stranger} if token else None) for w in (sh, ps)]
+        said = [w.run(me, "doctor", url=url, env={"WIREROOST_CURL_CONFIG": stranger} if token else None) for w in (sh, ps)]
         said = [(rc, out.replace(w.name, "WRAPPER"), err) for w, (rc, out, err) in zip((sh, ps), said)]
         assert said[0] == said[1] and said[0][0] == (1 if url or token else 0), said
     # A send with a key the server has seen: the same answer to both. (A new message would give each its own ID.)
@@ -8066,7 +8132,7 @@ def e_wrapper_profiles(srv, w):
     assert you(WIREROOST_CURL_CONFIG=path_of(a)) == a
     refused("agents", WIREROOST_CURL_CONFIG=w.profiles[b], say="set WIREROOST_URL, for example http://roost.local:8080")
     missing = os.path.join(srv.dir, "no-such.curl")
-    refused("agents", WIREROOST_URL=url, WIREROOST_CURL_CONFIG=missing, say=f"cannot read the curl profile: {missing}")
+    refused("agents", WIREROOST_URL=url, WIREROOST_CURL_CONFIG=missing, say=UNREADABLE_PATH)
 
     # WIREROOST_URL wins over the address in the profile, in both directions.
     dead = f"http://127.0.0.1:{free_port()}"
@@ -8124,7 +8190,7 @@ def e_wrapper_profiles(srv, w):
         assert (rc, out, err) == (1, "", "wireroost: the profile starts with a UTF-8 byte order mark, which curl does not "
                                   "accept: save the file as UTF-8 without a byte order mark: marked.curl\n"), (how, rc, out, err)
         rc, out, err = w.run_in(home, "agents", env={"WIREROOST_CURL_CONFIG": "none.curl", "WIREROOST_URL": url}, **how)
-        assert (rc, out, err) == (1, "", "wireroost: cannot read the curl profile: none.curl\n"), (how, rc, out, err)
+        assert (rc, out, err) == (1, "", "wireroost: " + UNREADABLE_PATH + "\n"), (how, rc, out, err)
 
     # A path in WIREROOST_CURL_CONFIG that is not a regular file, here a named pipe, is handed to curl
     # unread, as it always was: what the wrapper read from it would be gone for curl. The address then
@@ -8144,7 +8210,7 @@ def e_wrapper_profiles(srv, w):
     assert not feeder.is_alive()
     refused("agents", WIREROOST_CURL_CONFIG=pipe, say="set WIREROOST_URL, for example http://roost.local:8080")
     os.remove(pipe)
-    refused("agents", WIREROOST_CURL_CONFIG=folder, WIREROOST_URL=url, say=f"cannot read the curl profile: {folder}")
+    refused("agents", WIREROOST_CURL_CONFIG=folder, WIREROOST_URL=url, say=UNREADABLE_PATH)
     if w.kind == "sh":
         # The form this takes in bash: a process substitution, for a command that makes one request.
         env = {k: v for k, v in os.environ.items() if not k.startswith("WIREROOST_")}
@@ -8172,17 +8238,16 @@ def e_wrapper_profiles(srv, w):
     assert rc == 1 and out.replace("\r\n", "\n") == usage_text(w.kind) and err == "", (rc, out, err)
 
     # A profile that is not there.
-    refused("--profile", "mac/none", "agents",
-            say=f"cannot read the profile mac/none: {path_of('mac/none')}. Check the name, or run the setup "
-                "command that wireroost add printed for this participant")
+    refused("--profile", "mac/none", "agents", say=no_such_profile(folder))
+    refused("agents", WIREROOST_PROFILE="mac/none", say=no_such_profile(folder, "WIREROOST_PROFILE"))
     # After --profile the word --json is its value, a name like any other, and not the flag.
-    refused("--profile", "--json", "agents",
-            say=f"cannot read the profile --json: {path_of('--json')}. Check the name, or run the setup "
-                "command that wireroost add printed for this participant")
+    refused("--profile", "--json", "agents", say=no_such_profile(folder))
     longest = "a" * 64 + "/" + "b" * 64                                # the longest name there can be
-    refused(f"--profile={longest}", "agents",
-            say=f"cannot read the profile {longest}: {path_of(longest)}. Check the name, or run the setup "
-                "command that wireroost add printed for this participant")
+    refused(f"--profile={longest}", "agents", say=no_such_profile(folder))
+    # What was given is not repeated: here it is a token in the place of the name or of the path.
+    for word in (srv.tokens[a], "s3cret7", "a-token-of-another-form"):
+        refused("--profile", word, "agents", say=no_such_profile(folder))
+        refused("agents", WIREROOST_CURL_CONFIG=word, WIREROOST_URL=url, say=UNREADABLE_PATH)
     # A name that is not a participant name never becomes a path. The files such names would lead to are
     # there and hold a token the server accepts: none of them is used.
     for decoy in (os.path.join(folder, "..", "foo.curl"), os.path.join(home, "foo.curl"),
