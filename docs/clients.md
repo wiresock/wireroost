@@ -679,6 +679,11 @@ asks `GET /version` what the server can do when it starts. A server that does no
 the tools are there, each call says that the server is unreachable, and they work once it is back.
 After a change of the profile start the bridge again (`/mcp` in Claude Code).
 
+**After an upgrade or a rollback of the server start the bridge again as well.** It asks the server
+what it can do once, and keeps the answer while it runs: a bridge that has seen 0.3.3 goes on refusing
+`attach`, `attachments` and `download` after the server is 0.4.0, and one that has seen 0.4.0 goes on
+calling them after a rollback to 0.3.3, where they fail.
+
 - **A name that only the wrapper finds.** The Linux binary of the releases is static and looks names up
   in `/etc/hosts` and with the DNS servers of the machine. It does not see a name that comes only
   from Avahi (mDNS), as `roost.local` may. Put the name into `/etc/hosts`, or build the bridge on
