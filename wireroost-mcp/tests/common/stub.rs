@@ -140,6 +140,11 @@ impl Stub {
         calls.cloned().collect()
     }
 
+    /// How many requests came, with the question for the version.
+    pub fn requests(&self) -> usize {
+        self.notes.lock().unwrap().seen.len()
+    }
+
     pub fn last(&self) -> Seen {
         self.seen().pop().expect("a request")
     }

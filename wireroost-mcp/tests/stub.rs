@@ -402,7 +402,7 @@ fn a_client_gets_the_reason_why_there_is_no_bridge() {
         (start(&[]), "no profile is selected".to_owned(), None),
         (
             start(&["--profile", "bob"]),
-            "there is no profile bob".into(),
+            "there is no profile in ".into(),
             None,
         ),
     ];
@@ -457,11 +457,11 @@ fn a_client_gets_the_reason_why_there_is_no_bridge() {
     for method in ["server/discover", "tools/list"] {
         let answer = new.request(method, json!({ "_meta": meta }));
         let message = answer["error"]["message"].as_str().unwrap();
-        assert!(message.contains("there is no profile bob"), "{answer}");
+        assert!(message.contains("there is no profile in "), "{answer}");
     }
     let (status, errors) = start(&["--profile", "bob", "--check"]).wait();
     assert_eq!(status.code(), Some(1));
-    assert!(errors.contains("there is no profile bob"), "{errors}");
+    assert!(errors.contains("there is no profile in "), "{errors}");
 }
 
 #[test]
@@ -870,11 +870,10 @@ fn the_token_is_in_nothing_the_bridge_says_about_itself() {
         assert!(text.contains(part), "{text}\n  does not have: {part}");
     };
 
-    // A server that gives the token as its version, at an address with it.
+    // A server that gives the token as its version.
     let quoted = token.clone();
     let stub = Stub::start(move |_| about("WireRoost", &quoted, NEEDED));
-    let url = format!("{}/{token}", stub.url);
-    home.profile("alice", &url, &token);
+    home.profile("alice", &stub.url, &token);
     let (code, text) = run(&mut home.command(&["--profile", "alice", "--check"]));
     assert_eq!(code, 0);
     clean(&text, "OK: WireRoost [token removed] at http://");
@@ -891,7 +890,10 @@ fn the_token_is_in_nothing_the_bridge_says_about_itself() {
     let good = format!("# wireroost-url: http://h\nheader = \"Authorization: Bearer {token}\"\n");
     let utf16: Vec<u8> = good.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let bad = [
-        (format!("{good}proxy = p\n").into_bytes(), "option proxy"),
+        (
+            format!("{good}proxy = p\n").into_bytes(),
+            "does not know this option",
+        ),
         (
             good.replace("Bearer ", "Bearer").into_bytes(),
             "must be Bearer",
@@ -960,7 +962,7 @@ fn a_short_token_is_refused() {
         assert_eq!(out.status.success(), good, "{errors}");
         if !good {
             assert!(errors.contains("shorter than 12 characters"), "{errors}");
-            assert!(errors.contains("alice.curl"), "{errors}");
+            assert!(errors.contains("--profile"), "{errors}");
             assert!(!errors.contains(token), "{errors}");
         }
     }
@@ -978,6 +980,87 @@ fn a_short_token_is_refused() {
     let (_, errors) = Bridge::start(command).wait();
     assert!(errors.contains("shorter than 12 characters"), "{errors}");
     assert!(!errors.contains("roost-7"), "{errors}");
+}
+
+/// A token that was made by hand can be anything a profile, a name or a
+/// number can be.
+#[test]
+fn a_token_made_by_hand_is_in_no_error_about_a_profile() {
+    let home = Home::new();
+    for token in [
+        "prefixbearerx",
+        "bearerbearer",
+        "x-authorization",
+        "lab-token-made-by-hand",
+        "123456789012",
+        "a\\\"b=c:d/e+f12=",
+    ] {
+        let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+        let good =
+            format!("# wireroost-url: http://h\nheader = \"Authorization: Bearer {escaped}\"\n");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mut files = vec![
+            format!("{token}\n{good}").into_bytes(),
+            format!("--{token}\n{good}").into_bytes(),
+            format!("{good}{token} = 1\n").into_bytes(),
+            format!("{token}\n").into_bytes(),
+            format!("# {token}\nproxy = p\n").into_bytes(),
+            format!("header = \"{escaped}: Bearer {escaped}\"\n{good}{good}").into_bytes(),
+            format!("header = {token}\n{good}").into_bytes(),
+            good.replace("Bearer ", "Bearer").into_bytes(),
+            good.replace("Bearer ", "Basic ").into_bytes(),
+            good.replace("Authorization: Bearer ", "").into_bytes(),
+            good.replace("http://h", "h").into_bytes(),
+            good.replace("http://h", &format!("http://h/{token}"))
+                .into_bytes(),
+            utf16(&good),
+            utf16(&format!("{token}\n")),
+            [good.as_bytes(), b"\xff"].concat(),
+        ];
+        // And a file that is not there, whose name is all there is.
+        files.push(Vec::new());
+        for (i, bytes) in files.iter().enumerate() {
+            // Where the name of a file can have it.
+            let name = if token.contains(['/', '"']) {
+                "hand"
+            } else {
+                token
+            };
+            let path = home.0.join(format!("{i}-{name}.curl"));
+            if !bytes.is_empty() {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let mut command = home.command(&["--check"]);
+            let out = command
+                .env("WIREROOST_CURL_CONFIG", &path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{token} {i}: {text}");
+            assert!(!text.contains(token), "{token} {i}: {text}");
+            assert!(text.contains("profile"), "{token} {i}: {text}");
+        }
+        // Nor does it quote the client, whose token is as unknown then.
+        let mut bridge = Bridge::start(home.command(&["--profile", "bob"]));
+        for (method, params) in [
+            (token, json!({"_meta": modern()})),
+            ("tools/call", json!({"_meta": modern(), "name": token})),
+            ("resources/read", json!({"_meta": modern(), "uri": token})),
+            ("prompts/get", json!({"_meta": modern(), "name": token})),
+        ] {
+            let answer = bridge.request(method, params);
+            assert!(answer["error"].is_object(), "{answer}");
+            let message = &answer["error"];
+            assert!(
+                !message.to_string().contains(&json!(token).to_string()[1..]),
+                "{answer}"
+            );
+        }
+        let out = home.command(&["--profile", token]).output().unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains(token), "{text}");
+    }
 }
 
 /// A token of digits is a number as well, and an ID goes into the address of
@@ -1033,7 +1116,29 @@ fn a_token_that_is_a_number_goes_nowhere() {
     // client knows the answer by it.
     bridge.write(&json!({"jsonrpc": "2.0", "id": number, "method": token}));
     let answer = bridge.answer(number);
-    assert_eq!(answer["error"]["message"], "[token removed]", "{answer}");
+    assert_eq!(answer["error"]["message"], "unknown method", "{answer}");
+}
+
+/// The address is in every request, and in the log of whatever passes it on.
+#[test]
+fn a_token_in_the_address_is_refused() {
+    let stub = Stub::of_this_version(echo);
+    let (home, token) = (Home::new(), new_token());
+    let url = format!("{}/{token}", stub.url);
+    home.profile("alice", &url, &token);
+    home.profile("bob", &stub.url, &token);
+    for (name, url) in [("alice", ""), ("bob", url.as_str())] {
+        let mut command = home.command(&["--profile", name, "--check"]);
+        let out = command.env("WIREROOST_URL", url).output().unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("the server address holds the token"),
+            "{text}"
+        );
+        assert!(!text.contains(&token), "{text}");
+    }
+    assert_eq!(stub.requests(), 0);
 }
 
 /// The token from the side of the client: in no answer, and in no request.

@@ -169,10 +169,11 @@ fn profile_dirs(os: &str, env: Env) -> Vec<PathBuf> {
 /// picks one itself, also when the machine has only one: an agent that
 /// forgot its name must not speak with the token of another.
 ///
-/// An error has no token in it, also when the file is not one the bridge can
-/// read, or the token stands where the name or the path belongs.
+/// An error quotes neither the file nor the name or the path it was asked
+/// for by. The token is not known while there is no profile, and it can
+/// stand in any of them.
 pub fn load(name: Option<String>, env: Env) -> Result<Profile, String> {
-    load_on(std::env::consts::OS, name, env).map_err(|e| out::clean_of_strangers(&e))
+    load_on(std::env::consts::OS, name, env)
 }
 
 fn load_on(os: &str, name: Option<String>, env: Env) -> Result<Profile, String> {
@@ -180,7 +181,7 @@ fn load_on(os: &str, name: Option<String>, env: Env) -> Result<Profile, String> 
         Some(name) => (Some(name), "--profile"),
         None => (text_var(env, "WIREROOST_PROFILE")?, "WIREROOST_PROFILE"),
     };
-    let path = match &name {
+    let (path, shown) = match &name {
         Some(name) => {
             if !valid_name(name) {
                 return Err(format!(
@@ -192,63 +193,31 @@ fn load_on(os: &str, name: Option<String>, env: Env) -> Result<Profile, String> 
             let Some(first) = dirs.first() else {
                 return Err("the directory of the profiles is unknown: the home directory of this user is not set".into());
             };
-            dirs.iter()
-                .map(|dir| dir.join(&file))
-                .find(|path| path.is_file())
-                .ok_or_else(|| {
-                    format!(
-                        "there is no profile {name}: {}. Check the name, or run the setup command that wireroost add printed for this participant",
-                        first.join(&file).display()
-                    )
-                })?
+            let Some(dir) = dirs.iter().find(|dir| dir.join(&file).is_file()) else {
+                return Err(format!(
+                    "there is no profile in {} with the name that {from} gives. Check the name, or run the setup command that wireroost add printed for this participant",
+                    first.display()
+                ));
+            };
+            let shown = format!("the file in {} that {from} names", dir.display());
+            (dir.join(file), shown)
         }
-        None => var(env, "WIREROOST_CURL_CONFIG").map(PathBuf::from).ok_or(
-            "no profile is selected: pass --profile NAME (or set WIREROOST_PROFILE, or WIREROOST_CURL_CONFIG)",
-        )?,
+        None => {
+            let path = var(env, "WIREROOST_CURL_CONFIG").ok_or(
+                "no profile is selected: pass --profile NAME (or set WIREROOST_PROFILE, or WIREROOST_CURL_CONFIG)",
+            )?;
+            let shown = "the file that WIREROOST_CURL_CONFIG names".to_owned();
+            (PathBuf::from(path), shown)
+        }
     };
-    let bytes = std::fs::read(&path)
-        .map_err(|e| format!("cannot read the profile {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("cannot read the profile: {e}: {shown}"))?;
     let url = text_var(env, "WIREROOST_URL")?;
-    parse(&bytes, name, url).map_err(|e| {
-        let shown = path.display().to_string();
-        // A short token cannot be hidden anywhere, so the path goes.
-        let short = suspects(&bytes)
-            .into_iter()
-            .inspect(|word| out::hide(word))
-            .any(|word| word.len() < out::SHORTEST && shown.contains(&word));
-        if short { e } else { format!("{e}: {shown}") }
-    })
-}
-
-/// What could be the token in a file that is no profile: every word after
-/// `Bearer`, or after `Authorization` in a line without that.
-fn suspects(bytes: &[u8]) -> Vec<String> {
-    // UTF-16 has zero bytes between the letters.
-    let bytes: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
-    let text = String::from_utf8_lossy(&bytes);
-    let mut words = Vec::new();
-    for line in text.lines() {
-        let low = line.to_ascii_lowercase();
-        let Some(at) = low.rfind("bearer").map(|at| at + 6).or_else(|| {
-            let at = low.find("authorization")?;
-            Some(at + "authorization".len())
-        }) else {
-            continue;
-        };
-        let is_end = |c: char| c == '"' || c == '\u{fffd}' || c.is_whitespace();
-        words.extend(
-            line[at..]
-                .split(is_end)
-                .map(|word| word.trim_matches([':', '=']))
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned),
-        );
-    }
-    words
+    parse(&bytes, name, url).map_err(|e| format!("{e}: {shown}"))
 }
 
 /// The profile in `bytes`; `url` wins over the address in it. An error says
-/// what is wrong and where, and quotes nothing of the file but option names.
+/// what is wrong and in which line, and quotes nothing of the file.
 fn parse(
     bytes: &[u8],
     participant: Option<String>,
@@ -324,18 +293,9 @@ fn parse(
                 headers.push((name, header));
             }
             "cacert" => cacert = Some(PathBuf::from(value)),
-            other => {
-                // Only what looks like a name of curl: never a value that
-                // was put on the wrong line.
-                let shown = if other.len() <= 30
-                    && other.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-                {
-                    format!("the option {other}")
-                } else {
-                    "this option".to_owned()
-                };
+            _ => {
                 return Err(format!(
-                    "line {number} of the profile: the bridge does not know {shown}, only header and cacert"
+                    "line {number} of the profile: the bridge does not know this option, only header and cacert"
                 ));
             }
         }
@@ -356,6 +316,9 @@ fn parse(
             _ => return Err(format!("the profile has more than one server address line ('{URL_MARK}URL'), leave one")),
         },
     };
+    if out::holds_token(base.to_string().as_bytes()) {
+        return Err("the server address holds the token, and the address is in every request and in the logs of what passes it on: take the token out of the address. The profile".into());
+    }
     Ok(Profile {
         participant,
         base,
@@ -565,7 +528,7 @@ mod tests {
             (format!("{good}\0"), "zero byte"),
             (
                 format!("{good}proxy = http://p\n"),
-                "line 4 of the profile: the bridge does not know the option proxy",
+                "line 4 of the profile: the bridge does not know this option",
             ),
             (
                 format!("{good}{TOKEN}\n"),
@@ -676,7 +639,7 @@ mod tests {
         assert!(
             load(Some("bob"), &[])
                 .unwrap_err()
-                .contains("there is no profile bob")
+                .contains("there is no profile in ")
         );
         for name in ["", "../alice", "/alice", "a/b/c", "Alice", "a\\b", "a_b"] {
             let e = load(Some(name), alice).unwrap_err();

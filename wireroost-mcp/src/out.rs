@@ -3,8 +3,9 @@
 
 //! The ways out of the process, and the token that must not take any of them.
 //!
-//! The token is known here from the moment it is found in the profile, before
-//! anything is said about that profile. `say` and `print` are the only places
+//! The token is known here from the moment it is found in the profile. What is
+//! said before that, about a profile that is none, quotes nothing the token
+//! could be (`profile::load`). `say` and `print` are the only places
 //! that write to the standard error and the standard output (the lints at the
 //! top of `main.rs` see to it). What goes to the client goes through
 //! `clean_message` in `bridge.rs`.
@@ -19,9 +20,6 @@ const REMOVED: &str = "[token removed]";
 /// word, and the holes in the words would show what it is. The bridge works
 /// with no such token. Those of `wireroost add` have 64 characters.
 pub const SHORTEST: usize = 12;
-
-/// A token as `wireroost add` makes it has this many hexadecimal digits.
-const USUAL: usize = 64;
 
 /// Every form a token can have in a text, the longest first.
 static TOKENS: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -51,24 +49,6 @@ pub fn clean(mut text: String) -> String {
         }
     }
     text
-}
-
-/// The same for what is said before a token is known, or about a file it
-/// could not be read from: without everything that looks like one. Not for
-/// other texts, because a SHA-256 looks the same.
-pub fn clean_of_strangers(text: &str) -> String {
-    let mut cleaned = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let digits = |c: char| c.is_ascii_hexdigit();
-        let end = rest.find(|c| !digits(c)).unwrap_or(rest.len());
-        let (run, after) = rest.split_at(end);
-        cleaned.push_str(if run.len() >= USUAL { REMOVED } else { run });
-        let next = after.find(digits).unwrap_or(after.len());
-        cleaned.push_str(&after[..next]);
-        rest = &after[next..];
-    }
-    clean(cleaned)
 }
 
 /// A message to the client, one line of JSON, without the token. The ID of a
@@ -174,23 +154,6 @@ mod tests {
         }
         hide("to");
         assert_eq!(clean("to do".into()), "to do");
-    }
-
-    #[test]
-    fn what_looks_like_a_token() {
-        let token = "0123456789abcdef".repeat(4);
-        for (text, left) in [
-            (
-                format!("/a/{token}.curl: no"),
-                "/a/[token removed].curl: no",
-            ),
-            (token.clone(), "[token removed]"),
-            (format!("{token}00 \u{436}"), "[token removed] \u{436}"),
-            ("a decade, 12 caf\u{e9}s".into(), "a decade, 12 caf\u{e9}s"),
-            (String::new(), ""),
-        ] {
-            assert_eq!(clean_of_strangers(&text), left);
-        }
     }
 
     #[test]

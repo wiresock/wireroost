@@ -616,11 +616,14 @@ of the root certificates for a server with a [certificate authority of its own](
 profile with another option of curl. Without `cacert` the certificates of the system count.
 
 The token is taken from the profile only: there is no option, variable or tool argument for it. It is
-in no result, error or log line of the bridge, also when it comes back in an answer, stands in the
-name of a file or is used in place of the participant's name, and an argument or a file that holds it
-is not sent, a number that is the token among the arguments too. A token of fewer than 12 characters, which `wireroost add` never makes, is refused: it
-could be a part of any word, so it cannot be hidden. The wrappers still take it; for the bridge give
-the participant a new one.
+in no result, error or log line of the bridge, also when it comes back in an answer or stands in the
+name of a file. An argument, a number among them, or a file that holds it is not sent, and an address
+that holds it is refused. An error about a profile names the directory, the option or the variable and
+the line, and quotes neither the name of the profile nor anything in it.
+
+A token of fewer than 12 characters, which `wireroost add` never makes, is refused: it could be a part
+of any word, so it cannot be hidden. The wrappers still take it; for the bridge give the participant a
+new one.
 
 ### The tools
 

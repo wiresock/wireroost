@@ -358,7 +358,8 @@ and output:
   broken connection and the key of the repeat, also when a try after it, a repeat or a call beside it
   is refused, servers that are too old, something else, or come
   later, a damaged, a cut and a nameless file, HTTPS with `cacert`, and the
-  token: in an answer, in an argument, as a number too, and in everything the bridge says before it serves a client.
+  token: in an answer, in an argument, as a number too, in the address, and in everything the bridge
+  says before it serves a client, also with tokens made by hand that look like a part of a profile.
 
 CI runs them on Linux and macOS. The server does not run on Windows, so there CI runs all but
 `server.rs`. It also makes the release builds for the six systems and starts the ones it can. Not
